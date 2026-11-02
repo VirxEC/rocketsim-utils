@@ -82,7 +82,7 @@ pub mod curves {
         LinearPieceCurve::new([(0., 1.0), (1400., 0.1), (1410., 0.0)]);
     pub const LAT_FRICTION: LinearPieceCurve<2> = LinearPieceCurve::new([(0., 1.0), (1., 0.2)]);
     pub const NON_STICKY_FRICTION_FACTOR: LinearPieceCurve<3> =
-        LinearPieceCurve::new([(0., 0.1), (0.7075, 0.5), (1., 1.0)]);
+        LinearPieceCurve::new([(0., 0.1), (0.707, 0.5), (1., 1.0)]);
     pub const NON_STICKY_SCALE: f32 = NON_STICKY_FRICTION_FACTOR.get_output(1.0);
     pub const HANDBRAKE_LAT_FRICTION_FACTOR: LinearPieceCurve<1> =
         LinearPieceCurve::new([(0., 0.1)]);
@@ -96,7 +96,7 @@ pub mod boost_pads {
     // TODO: Do something about repetitive small/big pairs
     pub const CYL_HEIGHT: f32 = 95.0;
     pub const CYL_RAD_BIG: f32 = 208.0;
-    pub const CYL_RAD_SMALL: f32 = 144.0;
+    pub const CYL_RAD_SMALL: f32 = 176.0;
     pub const BOX_HEIGHT: f32 = 64.0;
     pub const BOX_RAD_BIG: f32 = 160.0;
     pub const BOX_RAD_SMALL: f32 = 96.0;

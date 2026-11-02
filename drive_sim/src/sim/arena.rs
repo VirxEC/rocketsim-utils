@@ -100,7 +100,7 @@ impl Arena {
             && let Some(boost_pad_grid) = self.boost_pad_grid.as_mut()
         {
             let max_boost = self.mutator_config.car_max_boost_amount;
-            boost_pad_grid.update_membership(&self.car.state);
+            boost_pad_grid.update_membership(&self.car.state, self.tick_time);
 
             boost_pad_grid.maybe_give_car_boost(
                 &mut self.car.state,

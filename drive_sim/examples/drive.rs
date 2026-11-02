@@ -27,7 +27,7 @@ struct GlamPhysics {
 
 impl GlamPhysics {
     fn local_pos(&self, vec: Vec3A) -> Vec3A {
-        self.rot.mul_transpose_vec3a(vec - self.pos)
+        self.rot.transpose_mul_vec3a(vec - self.pos)
     }
 }
 
@@ -190,8 +190,8 @@ fn main() {
 
                 let phys = GlamPhysics {
                     pos: car.pos,
-                    local_vel: car.rot_mat.mul_transpose_vec3a(car.vel),
-                    local_ang_vel: car.rot_mat.mul_transpose_vec3a(car.ang_vel),
+                    local_vel: car.rot_mat.transpose_mul_vec3a(car.vel),
+                    local_ang_vel: car.rot_mat.transpose_mul_vec3a(car.ang_vel),
                     rot: car.rot_mat,
                 };
 

@@ -61,6 +61,11 @@ impl RigidBody {
         &self.world_trans
     }
 
+    #[inline]
+    pub const fn get_world_rot(&self) -> Quat {
+        self.quat_trans
+    }
+
     fn get_inertia_tensor(world_mat: Mat3A, inv_inertia_local: Vec3A) -> Mat3A {
         let mut scaled_mat = world_mat.transpose();
         scaled_mat.x_axis *= inv_inertia_local;
@@ -174,6 +179,15 @@ impl RigidBody {
     #[inline]
     pub fn set_world_pos(&mut self, pos: Vec3A) {
         self.world_trans.translation = pos;
+    }
+
+    /// Set the world transform and its matching cached quaternion.
+    ///
+    /// The caller must supply a quaternion that describes the matrix.
+    /// This avoids a matrix conversion when the quaternion is already known.
+    pub fn set_world_trans_and_rot(&mut self, world_trans: Affine3A, quat: Quat) {
+        self.world_trans = world_trans;
+        self.quat_trans = quat;
     }
 
     pub fn get_vel_in_local_point(&self, rel_pos: Vec3A) -> Vec3A {

@@ -31,11 +31,16 @@ fn overlaps_values(pad_pos: Vec3A, radius: f32, pos: Vec3A) -> bool {
     dist_sq_2d < radius.powi(2) && (pos.z - pad_pos.z).abs() <= boost_pads::CYL_HEIGHT
 }
 
-fn hitbox_overlaps_pad_box(pad_pos: Vec3A, box_radius: f32, car_state: &CarState) -> bool {
+fn hitbox_overlaps_pad_box(
+    pad_pos: Vec3A,
+    box_radius: f32,
+    car_center: Vec3A,
+    car_state: &CarState,
+) -> bool {
     // The arena hardcodes the Octane body config.
     let config = CarBodyConfig::OCTANE;
     let rot = car_state.phys.rot_mat;
-    let center = car_state.phys.pos + rot * config.hitbox_pos_offset;
+    let center = car_center + rot * config.hitbox_pos_offset;
     let car_axes = [rot.x_axis, rot.y_axis, rot.z_axis];
     let car_half = config.hitbox_size * 0.5;
     let pad_half = Vec3A::new(box_radius, box_radius, boost_pads::BOX_HEIGHT);
@@ -133,13 +138,16 @@ impl BoostPadGrid {
         }
     }
 
-    pub(crate) fn update_membership(&mut self, car_state: &CarState) {
-        let car_pos = car_state.phys.pos;
+    pub(crate) fn update_membership(&mut self, car_state: &CarState, tick_time: f32) {
+        // Tests the car's position halfway through the tick,
+        // so a pickup can land on this tick or the next.
+        // Keep the native pad volumes, but probe at the same phase.
+        let car_pos = car_state.phys.pos - car_state.phys.vel * (0.5 * tick_time);
 
         if let Some(pad_idx) = self.touching_pad {
             let pad = &self.all_pads[pad_idx];
             if overlaps_values(pad.config().pos, pad.cyl_radius, car_pos)
-                || hitbox_overlaps_pad_box(pad.config().pos, pad.box_radius, car_state)
+                || hitbox_overlaps_pad_box(pad.config().pos, pad.box_radius, car_pos, car_state)
             {
                 return; // Membership is unchanged.
             }

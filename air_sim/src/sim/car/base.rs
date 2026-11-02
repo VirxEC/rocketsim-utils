@@ -102,7 +102,7 @@ impl Car {
 
     fn update_air_torque(&mut self, prev_is_flipping: bool, prev_flip_time: f32) {
         if self.state.is_flipping && self.state.flip_rel_torque != Vec3A::ZERO {
-            let mut rel_dodge_torque = self.state.flip_rel_torque;
+            let rel_dodge_torque = self.state.flip_rel_torque;
 
             let mut pitch_scale = 1.0;
             if rel_dodge_torque.y != 0.0
@@ -116,8 +116,14 @@ impl Car {
                         .min(1.0);
             }
 
-            rel_dodge_torque.y *= pitch_scale;
-            let dodge_torque = rel_dodge_torque * car_consts::flip::TORQUE * self.tick_time;
+            // Round each torque component to whole units before the pitch-cancel scale.
+            let mut dodge_torque = Vec3A::new(
+                (rel_dodge_torque.x * car_consts::flip::TORQUE.x).round_ties_even(),
+                (rel_dodge_torque.y * car_consts::flip::TORQUE.y).round_ties_even(),
+                0.0,
+            );
+            dodge_torque.y *= pitch_scale;
+            dodge_torque *= self.tick_time;
 
             self.body.add_impulse(
                 Impulse::Angular(self.body.world_trans.matrix3 * dodge_torque),
@@ -153,7 +159,7 @@ impl Car {
 
             let retain = (Vec3A::ONE - scaled_inputs.abs()).with_z(1.0);
             let damping = dirs
-                * (dirs.mul_transpose_vec3a(self.state.phys.ang_vel)
+                * (dirs.transpose_mul_vec3a(self.state.phys.ang_vel)
                     * car_consts::air_control::DAMPING
                     * retain);
 
