@@ -1,4 +1,4 @@
-use std::iter::repeat_n;
+use std::{iter::repeat_n, mem::MaybeUninit};
 
 use glam::{Vec3A, Vec4};
 
@@ -221,21 +221,28 @@ impl Tree {
             return false;
         }
 
-        let mut stack = [0usize; Self::TRAVERSAL_STACK_SIZE];
+        let mut stack = [MaybeUninit::<WideChild>::uninit(); Self::TRAVERSAL_STACK_SIZE];
+        stack[0].write(WideChild::branch(0));
+
         let mut stack_len = 1;
         while stack_len != 0 {
             stack_len -= 1;
-            let node = &self.wide_nodes[stack[stack_len]];
+
+            // SAFETY: only indices below `stack_len + 1` are read, each written before bump.
+            let work = unsafe { stack[stack_len].assume_init() };
+            if work.leaf_idx().is_some() {
+                return true;
+            }
+
+            let node = &self.wide_nodes[work.branch_idx()];
             let mask = node.intersection_mask(aabb);
-            for lane in 0..node.child_count as usize {
-                if mask & (1 << lane) == 0 {
-                    continue;
+            for lane in (0..node.child_count as usize).rev() {
+                if mask & (1 << lane) != 0 {
+                    std::hint::cold_path();
+                    debug_assert!(stack_len < Self::TRAVERSAL_STACK_SIZE);
+                    stack[stack_len].write(node.children[lane]);
+                    stack_len += 1;
                 }
-                if node.children[lane].leaf_idx().is_some() {
-                    return true;
-                }
-                stack[stack_len] = node.children[lane].branch_idx();
-                stack_len += 1;
             }
         }
         false

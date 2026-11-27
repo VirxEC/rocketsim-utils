@@ -49,6 +49,8 @@ fn to_rs_state(state: &BallState) -> rs::BallState {
             last_damage_tick: state.ds_info.last_damage_tick,
         },
         tick_count_since_kickoff: state.tick_count_since_kickoff,
+        // ball_sim keeps the ball active. It does not model ball sleeping.
+        ..rs::BallState::DEFAULT
     }
 }
 

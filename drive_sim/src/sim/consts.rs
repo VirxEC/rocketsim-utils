@@ -1,6 +1,6 @@
 use glam::Vec3A;
 
-use crate::{GameMode, sim::linear_piece_curve::LinearPieceCurve};
+use crate::{GameMode, shared::LinearPieceCurve};
 
 /// `BulletPhysics` Units (1m) to Unreal Units (2cm) conversion scale
 pub(crate) const BT_TO_UU: f32 = 50.0;

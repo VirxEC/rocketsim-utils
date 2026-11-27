@@ -107,7 +107,9 @@ impl SeqImpulseConstraintSolver {
             );
 
             for cp in &mut manifold.point_cache {
-                assert!(cp.distance_1 <= manifold.contact_processing_threshold);
+                if cp.distance_1 > manifold.contact_processing_threshold {
+                    continue;
+                }
 
                 let rel_pos1 = cp.pos_world_on_a - ball_trans;
                 let rel_pos2 = Vec3A::ZERO;

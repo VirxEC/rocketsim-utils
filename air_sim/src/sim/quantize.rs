@@ -1,8 +1,14 @@
-use glam::{Mat3A, Quat, Vec3A};
+use glam::{Quat, Vec3A};
 
 use crate::{
-    bullet::dynamics::rigid_body::RigidBody,
+    bullet::{
+        linear_math::{
+            game_get_rotation_scalar, game_quat_normalize_scalar, game_set_rotation_scalar_columns,
+        },
+        rigid_body::RigidBody,
+    },
     consts::{BT_TO_UU, UU_TO_BT, quantize},
+    shared::round_ties_even,
 };
 
 /// An extension of `Vec3A::signum` that keeps zero-components as zero (regardless of sign bit).
@@ -39,43 +45,13 @@ fn quantize_vec_ue3(vec: Vec3A, scale: f32, quantize_mode: VecQuantizeMode) -> V
 // Recorded-state model of the replicated-rigid-body quaternion
 // representation. These are the scalar Bullet forms. This model reproduces
 // the recorded representation; it is not a recovered native routine.
-fn game_set_rotation_scalar(q: Quat) -> Mat3A {
-    let d = ((q.x * q.x + q.y * q.y) + q.z * q.z) + q.w * q.w;
-    let s = 2.0 / d;
-    let xs = q.x * s;
-    let ys = q.y * s;
-    let zs = q.z * s;
-    let wx = q.w * xs;
-    let wy = q.w * ys;
-    let wz = q.w * zs;
-    let xx = q.x * xs;
-    let xy = q.x * ys;
-    let xz = q.x * zs;
-    let yy = q.y * ys;
-    let yz = q.y * zs;
-    let zz = q.z * zs;
-    Mat3A::from_cols(
-        Vec3A::new(1.0 - (yy + zz), xy + wz, xz - wy),
-        Vec3A::new(xy - wz, 1.0 - (xx + zz), yz + wx),
-        Vec3A::new(xz + wy, yz - wx, 1.0 - (xx + yy)),
-    )
-}
-
-fn game_quat_normalize_scalar(q: Quat, min_len_sq: f32) -> Quat {
-    let len_sq = ((q.x * q.x + q.y * q.y) + q.z * q.z) + q.w * q.w;
-    if len_sq.partial_cmp(&min_len_sq) != Some(std::cmp::Ordering::Greater) {
-        return Quat::IDENTITY;
-    }
-    let s = 1.0 / len_sq.sqrt();
-    Quat::from_xyzw(q.x * s, q.y * s, q.z * s, q.w * s)
-}
 
 fn game_quat_quantize_component(c: f32) -> f32 {
     const MAX: i32 = (1 << 18) - 1;
     let max_f = MAX as f32;
     let mut v = ((c * std::f32::consts::SQRT_2) * 0.5 + 0.5) * max_f;
     v = (v + v) + 0.5;
-    let k = ((v.round_ties_even() as i32) >> 1).clamp(0, MAX);
+    let k = ((round_ties_even(v) as i32) >> 1).clamp(0, MAX);
     let r = k as f32 / max_f - 0.5;
     (r + r) * 0.707_106_77
 }
@@ -119,7 +95,7 @@ fn game_rb_state_quantize_quat(q_in: Quat) -> Quat {
 /// Quantize position, orientation, linear velocity, and angular velocity.
 pub fn quantize(body: &mut RigidBody) {
     let new_pos = quantize_vec_ue3(
-        body.get_world_pos() * BT_TO_UU,
+        body.world_trans.translation * BT_TO_UU,
         quantize::POS_SCALE,
         VecQuantizeMode::Position,
     ) * UU_TO_BT;
@@ -134,12 +110,18 @@ pub fn quantize(body: &mut RigidBody) {
         VecQuantizeMode::Velocity,
     );
 
-    body.set_world_pos(new_pos);
+    body.world_trans.translation = new_pos;
     body.lin_vel = new_vel;
     body.ang_vel = new_ang_vel;
 
-    let rot = game_rb_state_quantize_quat(body.get_world_rot());
-    let mut trans = *body.get_world_trans();
-    trans.matrix3 = game_set_rotation_scalar(rot);
-    body.set_world_trans_and_rot(trans, rot);
+    let basis = body.world_trans.matrix3;
+    let rot = game_rb_state_quantize_quat(game_get_rotation_scalar(
+        basis.x_axis,
+        basis.y_axis,
+        basis.z_axis,
+    ));
+    let mut trans = body.world_trans;
+    trans.matrix3 = game_set_rotation_scalar_columns(rot);
+    body.world_trans = trans;
+    body.world_rotation = rot;
 }

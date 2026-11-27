@@ -1,4 +1,4 @@
-use glam::{Affine3A, IVec3, Mat3A, Vec3A};
+use glam::{Affine3A, Mat3A, Vec3A};
 
 use crate::{
     CarBodyConfig, CarControls, CarState, MutatorConfig,
@@ -7,46 +7,12 @@ use crate::{
         rigid_body::{Impulse, RigidBody},
     },
     consts::{BT_TO_UU, UU_TO_BT, car as car_consts},
+    shared::{round_ties_even, round_ties_even_vec3a},
+    sim::{
+        car::car_controls::{quantize_axis_input, quantize_axis_inputs},
+        ue3,
+    },
 };
-
-/// Asymmetric 8-bit input quantization: negatives scale by 128, positives by 127.
-fn quantize_axis_inputs(ctrls: Vec3A) -> Vec3A {
-    const UPPER_BOUND: Vec3A = Vec3A::splat(128.0);
-    const LOWER_BOUND: Vec3A = Vec3A::splat(127.0);
-
-    let clamped = ctrls.clamp(Vec3A::NEG_ONE, Vec3A::ONE);
-    let scale = Vec3A::select(clamped.cmplt(Vec3A::ZERO), UPPER_BOUND, LOWER_BOUND);
-    let biased = clamped * scale + UPPER_BOUND;
-    let w = biased + biased + Vec3A::splat(0.5);
-    let byte = ((w.round().as_ivec3() >> 1i32) & IVec3::splat(0xFF)).as_vec3a();
-    let s = byte - UPPER_BOUND;
-
-    Vec3A::select(
-        s.cmplt(Vec3A::ZERO),
-        s * (1.0 / UPPER_BOUND),
-        s / LOWER_BOUND,
-    )
-}
-
-/// Single-axis form of [`quantize_axis_inputs`].
-#[must_use]
-fn quantize_axis_input(x: f32) -> f32 {
-    let clamped = x.clamp(-1.0, 1.0);
-    let y = if clamped < 0.0 {
-        (clamped * 128.0).max(-128.0)
-    } else {
-        (clamped * 127.0).min(127.0)
-    };
-    let w = ((y + 128.0) + (y + 128.0)) + 0.5;
-    let eax = w.round_ties_even() as i32;
-    let byte = ((eax >> 1) & 0xFF) as u8;
-    let s = (byte as f32) - 128.0;
-    if byte < 0x80 {
-        s * (1.0 / 128.0)
-    } else {
-        s / 127.0
-    }
-}
 
 #[derive(Clone, Copy)]
 pub struct Car {
@@ -100,7 +66,15 @@ impl Car {
         self.state = *state;
     }
 
-    fn update_air_torque(&mut self, prev_is_flipping: bool, prev_flip_time: f32) {
+    fn update_air_torque(
+        &mut self,
+        mutator_config: &MutatorConfig,
+        quant_throttle: f32,
+        prev_is_flipping: bool,
+        prev_flip_time: f32,
+    ) {
+        let (forward_dir, right_dir, up_dir) = ue3::quat_axes(self.body.world_rotation);
+
         if self.state.is_flipping && self.state.flip_rel_torque != Vec3A::ZERO {
             let rel_dodge_torque = self.state.flip_rel_torque;
 
@@ -117,19 +91,24 @@ impl Car {
             }
 
             // Round each torque component to whole units before the pitch-cancel scale.
-            let mut dodge_torque = Vec3A::new(
-                (rel_dodge_torque.x * car_consts::flip::TORQUE.x).round_ties_even(),
-                (rel_dodge_torque.y * car_consts::flip::TORQUE.y).round_ties_even(),
+            let mut dodge_torque = round_ties_even_vec3a(Vec3A::new(
+                rel_dodge_torque.x * car_consts::flip::TORQUE.x,
+                rel_dodge_torque.y * car_consts::flip::TORQUE.y,
                 0.0,
-            );
+            ));
             dodge_torque.y *= pitch_scale;
             dodge_torque *= self.tick_time;
 
-            self.body.add_impulse(
-                Impulse::Angular(self.body.world_trans.matrix3 * dodge_torque),
-                false,
-                true,
+            let world_torque = Vec3A::new(
+                (dodge_torque.y * right_dir.x + dodge_torque.x * forward_dir.x)
+                    + dodge_torque.z * up_dir.x,
+                (dodge_torque.y * right_dir.y + dodge_torque.x * forward_dir.y)
+                    + dodge_torque.z * up_dir.y,
+                (dodge_torque.y * right_dir.z + dodge_torque.x * forward_dir.z)
+                    + dodge_torque.z * up_dir.z,
             );
+            self.body
+                .add_impulse(Impulse::Angular(world_torque), false, true);
         }
 
         {
@@ -145,9 +124,9 @@ impl Car {
             }
 
             let dirs = Mat3A::from_cols(
-                -self.state.get_right_dir(),   // pitch
-                self.state.get_up_dir(),       // yaw
-                -self.state.get_forward_dir(), // roll
+                -right_dir,   // pitch
+                up_dir,       // yaw
+                -forward_dir, // roll
             );
 
             let scaled_inputs = inputs * Vec3A::new(pitch_torque_scale, 1.0, 1.0);
@@ -173,16 +152,22 @@ impl Car {
         let throttle_scale = if self.state.is_boosting {
             1.0
         } else {
-            quantize_axis_input(self.state.controls.throttle)
+            quant_throttle
         };
         if throttle_scale != 0.0 {
-            let throttle_force = self.state.get_forward_dir()
-                * throttle_scale
-                * car_consts::drive::THROTTLE_AIR_ACCEL
-                * UU_TO_BT
-                * self.tick_time;
-            self.body
-                .add_impulse(Impulse::Linear(throttle_force), false, true);
+            // Target force grouping: ((forward * (accel * mass)) * input)
+            // * UU_TO_BT, then the official force path applies
+            // (force * inv_mass) * dt.
+            let mass = mutator_config.car_mass;
+            let inv_mass = 1.0 / mass;
+            let force = ((forward_dir * (car_consts::drive::THROTTLE_AIR_ACCEL * mass))
+                * throttle_scale)
+                * UU_TO_BT;
+            self.body.add_impulse(
+                Impulse::Linear((force * inv_mass) * self.tick_time),
+                false,
+                true,
+            );
         }
     }
 
@@ -256,39 +241,54 @@ impl Car {
 
                         let forward_speed_ratio = forward_speed_uu.abs() / car_consts::MAX_SPEED;
 
-                        let mut initial_dodge_vel =
-                            deadzone_dodge_dir * car_consts::flip::INITIAL_VEL_SCALE;
+                        // Target dodge grouping. The initial velocity is
+                        // mass-scaled, the backward X scale is rounded before
+                        // the speed ratio, and the official impulse path
+                        // divides by the same mass.
+                        let mass = mutator_config.car_mass;
+                        let inv_mass = 1.0 / mass;
+                        let dodge_imp = car_consts::flip::INITIAL_VEL_SCALE * mass;
+                        let dodge_imp_x = if should_dodge_backwards {
+                            round_ties_even(dodge_imp * car_consts::flip::BACKWARD_IMPULSE_SCALE_X)
+                        } else {
+                            dodge_imp
+                        };
+                        let mut initial_dodge_vel = Vec3A::new(
+                            deadzone_dodge_dir.x * dodge_imp_x,
+                            deadzone_dodge_dir.y * dodge_imp,
+                            0.0,
+                        );
                         initial_dodge_vel.x *=
                             ((max_speed_scale_x - 1.) * forward_speed_ratio) + 1.0;
                         initial_dodge_vel.y *= ((car_consts::flip::SIDE_IMPULSE_MAX_SPEED_SCALE
                             - 1.)
                             * forward_speed_ratio)
                             + 1.0;
-                        if should_dodge_backwards {
-                            initial_dodge_vel.x *= car_consts::flip::BACKWARD_IMPULSE_SCALE_X;
-                        }
 
-                        let forward_dir_2d =
-                            self.state.get_forward_dir().with_z(0.0).normalize_or_zero();
+                        let (forward, _, _) = ue3::quat_axes(self.body.world_rotation);
+                        let forward_dir_2d = ue3::dodge_direction(forward);
                         let right_dir_2d = Vec3A::new(-forward_dir_2d.y, forward_dir_2d.x, 0.0);
                         let final_delta_vel = initial_dodge_vel.x * forward_dir_2d
                             + initial_dodge_vel.y * right_dir_2d;
 
-                        self.body.add_impulse(
-                            Impulse::Linear(final_delta_vel * UU_TO_BT),
-                            false,
-                            false,
-                        );
+                        let impulse_bt = final_delta_vel * UU_TO_BT;
+                        self.body
+                            .add_impulse(Impulse::Linear(impulse_bt * inv_mass), false, false);
                         self.body.limit_vels(
                             car_consts::MAX_SPEED * UU_TO_BT,
                             car_consts::MAX_ANG_SPEED,
                         );
                     }
                 } else {
-                    let jump_start_force =
-                        self.state.get_up_dir() * mutator_config.jump_immediate_force * UU_TO_BT;
-                    self.body
-                        .add_impulse(Impulse::Linear(jump_start_force), false, false);
+                    let (_, _, up_dir) = ue3::quat_axes(self.body.world_rotation);
+                    let mass = mutator_config.car_mass;
+                    let jump_impulse =
+                        (up_dir * (mutator_config.jump_immediate_force * mass)) * UU_TO_BT;
+                    self.body.add_impulse(
+                        Impulse::Linear(jump_impulse * (1.0 / mass)),
+                        false,
+                        false,
+                    );
                     // Clamp speed after the impulse, as after a dodge impulse.
                     self.body
                         .limit_vels(car_consts::MAX_SPEED * UU_TO_BT, car_consts::MAX_ANG_SPEED);
@@ -312,9 +312,23 @@ impl Car {
         }
     }
 
-    fn update_boost(&mut self, mutator_config: &MutatorConfig) {
-        let accel = mutator_config.boost_accel_air;
+    /// Apply one target boost force.
+    ///
+    /// The target rotates `(1, 0, 0)` by the tick-start quantized body
+    /// quaternion and always uses the ground boost acceleration value.
+    fn apply_boost_force(&mut self, mutator_config: &MutatorConfig) {
+        let mass = mutator_config.car_mass;
+        let inv_mass = 1.0 / mass;
+        let boost_dir = ue3::quat_rotate(self.body.world_rotation, Vec3A::X);
+        let force = (boost_dir * (mutator_config.boost_accel_air * mass)) * UU_TO_BT;
+        self.body.add_impulse(
+            Impulse::Linear((force * inv_mass) * self.tick_time),
+            false,
+            true,
+        );
+    }
 
+    fn update_boost(&mut self, mutator_config: &MutatorConfig) {
         if self.state.is_boosting {
             let cost = mutator_config.boost_used_per_second * self.tick_time;
             self.state.boost = (self.state.boost - cost).max(0.0);
@@ -336,24 +350,14 @@ impl Car {
                 self.state.boosting_time += self.tick_time;
                 self.state.time_since_boosted = 0.0;
 
-                self.body.add_impulse(
-                    Impulse::Linear(
-                        accel * self.state.get_forward_dir() * UU_TO_BT * self.tick_time,
-                    ),
-                    false,
-                    true,
-                );
+                self.apply_boost_force(mutator_config);
             }
         } else if self.state.controls.boost && self.state.boost > 0.0 {
             self.state.is_boosting = true;
             self.state.boosting_time += self.tick_time;
             self.state.time_since_boosted = 0.0;
 
-            self.body.add_impulse(
-                Impulse::Linear(accel * self.state.get_forward_dir() * UU_TO_BT * self.tick_time),
-                false,
-                true,
-            );
+            self.apply_boost_force(mutator_config);
         } else {
             self.state.is_boosting = false;
             self.state.boosting_time = 0.0;
@@ -396,6 +400,10 @@ impl Car {
         let forward_speed_uu = self.body.get_forward_speed() * BT_TO_UU;
         let jump_pressed = self.state.controls.jump && !self.state.prev_controls.jump;
 
+        // Controls do not change until the next tick. The air throttle uses
+        // the same quantized throttle as the other consumers.
+        let quant_throttle = quantize_axis_input(self.state.controls.throttle);
+
         let prev_is_flipping = self.state.is_flipping;
         let prev_flip_time = self.state.flip_time;
         let was_is_jumping = self.state.is_jumping;
@@ -406,7 +414,12 @@ impl Car {
             was_is_jumping,
         );
 
-        self.update_air_torque(prev_is_flipping, prev_flip_time);
+        self.update_air_torque(
+            mutator_config,
+            quant_throttle,
+            prev_is_flipping,
+            prev_flip_time,
+        );
         self.update_boost(mutator_config);
     }
 
@@ -425,7 +438,7 @@ impl Car {
     pub fn step_tick(&mut self, mutator_config: &MutatorConfig) {
         self.body
             .limit_vels(car_consts::MAX_SPEED * UU_TO_BT, car_consts::MAX_ANG_SPEED);
-        crate::bullet::quantize::quantize(&mut self.body);
+        crate::sim::quantize::quantize(&mut self.body);
         // Sync the cached state after rigid-body limits.
         self.state.phys.vel = self.body.lin_vel * BT_TO_UU;
         self.state.phys.ang_vel = self.body.ang_vel;

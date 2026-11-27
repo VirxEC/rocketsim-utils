@@ -2,6 +2,10 @@ use std::f32::consts::FRAC_PI_4;
 
 use glam::{Affine3A, Mat3A, Quat, Vec3A, Vec4};
 
+use crate::bullet::linear_math::{
+    game_quat_normalize_scalar, game_set_rotation_scalar_columns, quat_from_basis_columns,
+};
+
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Impulse {
     /// (lin_impulse)
@@ -45,7 +49,11 @@ impl RigidBody {
         Self {
             mass,
             world_trans,
-            quat_trans: Quat::IDENTITY,
+            quat_trans: quat_from_basis_columns(
+                Mat3A::IDENTITY.x_axis,
+                Mat3A::IDENTITY.y_axis,
+                Mat3A::IDENTITY.z_axis,
+            ),
             inv_mass: 1.0 / mass,
             inv_inertia_local,
             inv_inertia_tensor_world,
@@ -148,30 +156,41 @@ impl RigidBody {
     pub fn integrate_trans(&mut self, tick_time: f32) {
         self.world_trans.translation += self.lin_vel * tick_time;
 
-        let mut angle = self.ang_vel.length();
+        let fwd = self.world_trans.matrix3.x_axis;
+        let right = self.world_trans.matrix3.y_axis;
+        let up = self.world_trans.matrix3.z_axis;
 
+        let mut angle = self.ang_vel.length_squared().sqrt();
         let angular_motion_threshold = FRAC_PI_4 / tick_time;
         if angle > angular_motion_threshold {
             angle = angular_motion_threshold;
         }
 
-        let half_angle = angle * tick_time * 0.5;
+        let (sin_half, cos_half) = ((angle * tick_time) * 0.5).sin_cos();
         let axis = self.ang_vel
             * if angle < 0.001 {
-                0.5 * tick_time - tick_time * tick_time * tick_time * 0.020_833_334 * angle * angle
+                tick_time * 0.5
+                    - (((tick_time * tick_time) * tick_time) * 0.020_833_334 * angle) * angle
             } else {
-                half_angle.sin() / angle
+                sin_half / angle
             };
 
-        let dorn = Quat::from_vec4(axis.extend(half_angle.cos()));
-        self.quat_trans = (dorn * self.quat_trans).normalize();
-        self.world_trans.matrix3 = Mat3A::from_quat(self.quat_trans);
+        let dorn = Quat::from_vec4(axis.extend(cos_half));
+        let current = quat_from_basis_columns(fwd, right, up);
+        self.quat_trans = game_quat_normalize_scalar(dorn * current, -1.0);
+
+        let columns = game_set_rotation_scalar_columns(self.quat_trans);
+        self.world_trans.matrix3 = Mat3A::from_cols(columns.x_axis, columns.y_axis, columns.z_axis);
 
         self.update_inertia_tensor();
     }
 
     pub fn set_center_of_mass_trans(&mut self, xform: Affine3A) {
-        self.quat_trans = Quat::from_mat3a(&xform.matrix3);
+        self.quat_trans = quat_from_basis_columns(
+            xform.matrix3.x_axis,
+            xform.matrix3.y_axis,
+            xform.matrix3.z_axis,
+        );
         self.world_trans = xform;
         self.update_inertia_tensor();
     }

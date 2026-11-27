@@ -1,6 +1,6 @@
 use glam::{Affine3A, Mat3A, Quat, Vec3A};
 
-use crate::bullet::transform_util::integrate_trans;
+use crate::bullet::linear_math::{game_get_rotation_scalar, integrate_trans};
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Impulse {
@@ -105,14 +105,22 @@ impl RigidBody {
     }
 
     pub fn integration_trans(&mut self, time_step: f32) {
-        self.world_trans.translation += self.lin_vel * time_step;
-        integrate_trans(&mut self.world_rotation, self.ang_vel, time_step);
-        self.world_trans.matrix3 = Mat3A::from_quat(self.world_rotation);
+        integrate_trans(
+            &mut self.world_trans,
+            &mut self.world_rotation,
+            self.lin_vel,
+            self.ang_vel,
+            time_step,
+        );
         self.update_inertia_tensor();
     }
 
     pub fn set_center_of_mass_trans(&mut self, xform: Affine3A) {
-        self.world_rotation = Quat::from_mat3a(&xform.matrix3);
+        self.world_rotation = game_get_rotation_scalar(
+            xform.matrix3.x_axis,
+            xform.matrix3.y_axis,
+            xform.matrix3.z_axis,
+        );
         self.world_trans = xform;
         self.update_inertia_tensor();
     }

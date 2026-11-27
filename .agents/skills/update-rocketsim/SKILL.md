@@ -40,17 +40,21 @@ Incremental diffs (`old→new` only) are what matter. Ignore `Cargo.toml`
 |---|---|---|
 | `src/sim/car/base.rs` driving (`update_wheels`, friction input) | `drive_sim/src/sim/car/base.rs` | Single car, always grounded; `wheels_with_contact` is `[bool; 4]` |
 | `src/sim/car/base.rs` air torque / flip / air throttle | `air_sim/src/sim/car/base.rs` | No wheels/ground; `update_double_jump_or_flip` is the dodge source |
+| `src/sim/car/wheels.rs` driving (`update_wheels`, friction input) | `drive_sim/src/sim/car/base.rs` | Single car, always grounded; `wheels_with_contact` is `[bool; 4]` |
 | `src/sim/car/base.rs` turn torque | `turn_sim/src/lib.rs` | Pure rotation; no flip/pitch-lock state (parity fixture sets `flip_time` past `PITCHLOCK_EXTRA_TIME`). Mirrors the per-tick car `ang_vel` quantization |
-| `src/shared/quantize.rs` input helpers | helpers in `drive_sim` + `air_sim` car `base.rs` | Copy verbatim (see rules below) |
+| `src/sim/quantize.rs`, `src/sim/car/car_controls.rs` input helpers | helpers in `drive_sim` + `air_sim` car `base.rs` | Copy verbatim (see rules below) |
+| `src/sim/ue3.rs`, `src/shared/round.rs` | helpers in each util that needs them | Tick-start quaternion axes, `dodge_direction`, and magic-constant rounding |
 | `src/sim/car/car_controls.rs` | `air_sim/.../car_controls.rs` | Only `pyr()`/`with_pyr()`-style API changes apply; `drive_sim`/`turn_sim` have reduced controls without `pyr` |
 | `src/sim/boost_pad/base.rs` | `drive_sim/src/sim/boost_pad/base.rs` | Only util with boost pads |
 | `src/sim/ball/base.rs`, `src/sim/arena/base.rs`, `src/sim/phys_state.rs` | `ball_sim/...` | Manifold clear/count APIs, `set_state` clearing, derive changes |
 | `src/sim/consts.rs` | each util's `consts` | Utils keep intentional subsets — only port values they actually use |
 | `src/bullet/.../vehicle_rl.rs` reorderings | usually N/A | `drive_sim` has a simplified floor-only SIMD vehicle with no ground-stick/pushback/dynamic bodies; `ball_sim` has its own dispatcher |
+| `src/bullet/linear_math/transform_util.rs`, `game_rotation.rs` | `air_sim` + `drive_sim` rigid bodies | Orientation integrates and quantizes from matrix basis columns, not the stored quaternion |
 | `src/bullet/dynamics/simulation_island_manager.rs` | `ball_sim/.../dispatch/collision_world.rs` | One dynamic body means every island key is equal, but RocketSim still sorts `active_manifolds`; port the equal-key permutation or long runs drift |
 | `src/bullet/collision/broadphase/axis_sweep.rs` | `ball_sim/.../broadphase/axis_sweep.rs` | Port it: pair insertion/removal order assigns manifold indices and drives retained-pair dispatch, so a cell-only scan diverges in multi-contact corners |
 | `src/base.rs` Soccar mesh ordering | `ball_sim/src/base.rs` | Sort Soccar meshes by `GameMode::soccar_component_order`; otherwise static handle order (and therefore axis-sweep pair order) differs |
 | demolish/respawn, 3-wheel configs, `is_on_ground` flows | N/A | Utils have no demos, no jumping off ground (`drive_sim`), no air-to-ground transitions (`air_sim`) |
+| ball sleeping / activation | N/A | `ball_sim` stays always-active. A sleeping ball has zero velocity, so a caller must not step it |
 
 Past examples: 0.2.6 added input quantization (throttle/steer/pyr through
 `quantize_axis_inputs`, `pyr(): Vec3→Vec3A`); 0.2.7 replaced suspension consts
@@ -58,7 +62,12 @@ with per-body `suspension_strengths()` and reworked dodge-dir computation;
 0.2.5 fixed the boost-pad AABB to use `cyl_radius`; 0.2.12 quantized the dodge
 deadzone check and pitch-cancel input, dropped `has_flipped` from the pitch
 lock, made `flip_time` advance while inactive, and stopped converting
-`ang_vel` through UU for quantization.
+`ang_vel` through UU for quantization. 0.3.7 moved wheel logic to
+`sim/car/wheels.rs`, applied target mass-scaled impulse grouping to air,
+jump, dodge, auto-flip, and boost forces, used the tick-start quantized body
+quaternion for force directions, made wheel friction use the quantized
+throttle, rounded the backward dodge X scale before the speed ratio, and
+integrated orientation from matrix basis columns.
 
 ## 4. Port rules
 
@@ -66,14 +75,17 @@ lock, made `flip_time` advance while inactive, and stopped converting
   order. Never "simplify" rounding or reorder arithmetic — utils must be
   bit-parity with RocketSim, and 1-ulp differences are real (e.g. per-body
   suspension values like 35.735 vs the old 35.75 const).
-- Known invariants (re-verify against the diff, don't assume): sticky force
-  keeps **raw** throttle; vehicle friction input stays unconditional
-  `boost → 1.0`; since 0.2.12 the dodge deadzone uses the same quantized
-  `dodge_input` as the dodge vector (older releases checked raw inputs);
-  car `ang_vel` is quantized in BT without a UU round trip;
-  `quantize_axis_inputs` (`.round()`) and `quantize_axis_input`
-  (`round_ties_even`) are byte-equivalent by construction (the `>> 1` folds
-  the tie difference away).
+- Known invariants (re-verify against the diff, don't assume): since 0.3.7
+  the sticky gate uses **quantized** throttle and vehicle friction input uses
+  the **quantized** throttle (boost no longer forces `1.0`); boost always
+  uses the ground acceleration and tick-start body quaternion; force impulses
+  use the target mass-scaled grouping `(force * inv_mass) * dt`; since 0.2.12
+  the dodge deadzone uses the same quantized `dodge_input` as the dodge
+  vector (older releases checked raw inputs); car `ang_vel` is quantized in
+  BT without a UU round trip; orientation is integrated and quantized from
+  matrix basis columns; `quantize_axis_inputs` (`.round()`) and
+  `quantize_axis_input` (`round_ties_even`) are byte-equivalent by
+  construction (the `>> 1` folds the tie difference away).
 - Distinguish real drift from intentional simplifications: if a util lacks the
   concept entirely (demos, dynamic-body contacts, 3 wheels), it's N/A. If it
   has the concept with copied code, it must match.

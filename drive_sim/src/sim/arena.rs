@@ -81,7 +81,7 @@ impl Arena {
             consts::car::MAX_SPEED * consts::UU_TO_BT,
             consts::car::MAX_ANG_SPEED,
         );
-        crate::bullet::dynamics::quantize::quantize(&mut self.bullet_world.collision_obj);
+        crate::sim::quantize::quantize(&mut self.bullet_world.collision_obj);
         self.car.state.phys.vel = self.bullet_world.collision_obj.lin_vel * consts::BT_TO_UU;
         self.car.state.phys.ang_vel = self.bullet_world.collision_obj.ang_vel;
 

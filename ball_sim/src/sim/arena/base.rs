@@ -222,7 +222,7 @@ impl Arena {
                 self.config.mutators.ball_max_speed * UU_TO_BT,
                 consts::ball::MAX_ANG_SPEED,
             );
-            crate::shared::quantize::quantize(ball_rb);
+            crate::sim::quantize::quantize(ball_rb);
             // Sync the cached state after rigid-body limits.
             self.ball.state.phys.vel = ball_rb.lin_vel * BT_TO_UU;
             self.ball.state.phys.ang_vel = ball_rb.ang_vel;
