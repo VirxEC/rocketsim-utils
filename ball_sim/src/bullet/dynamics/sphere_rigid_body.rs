@@ -1,6 +1,10 @@
 use glam::Vec3A;
 
-use crate::{bullet::collision::shapes::sphere_shape::SphereShape, sim::consts::TICK_TIME};
+use crate::{
+    bullet::{collision::shapes::sphere_shape::SphereShape, linear_math::cross_unfused},
+    shared::math::powf,
+    sim::consts::TICK_TIME,
+};
 
 pub struct SphereRigidBodyConstructionInfo {
     pub mass: f32,
@@ -90,7 +94,7 @@ impl SphereRigidBody {
             accum_lin_vel: Vec3A::ZERO,
             accum_ang_vel: Vec3A::ZERO,
             linear_damping,
-            damping_factor: (1.0 - linear_damping).powf(TICK_TIME),
+            damping_factor: powf((1.0 - linear_damping).max(0.0), TICK_TIME),
             inv_mass_splat: Vec3A::splat(inv_mass),
             contact_breaking_threshold: info.collision_shape.get_contact_breaking_threshold(),
         }
@@ -143,7 +147,7 @@ impl SphereRigidBody {
             }
             Impulse::LinearRelPos(v, rel_pos) => {
                 lin_impulse = v * massed_scaler;
-                ang_impulse = self.inv_inertia_local * rel_pos.cross(v);
+                ang_impulse = self.inv_inertia_local * cross_unfused(rel_pos, v);
                 if !massed {
                     ang_impulse *= self.mass; // Have to undo the effects of inv inertia tensor
                 }
@@ -179,7 +183,7 @@ impl SphereRigidBody {
     }
 
     pub fn get_vel_in_local_point(&self, rel_pos: Vec3A) -> Vec3A {
-        self.lin_vel + self.ang_vel.cross(rel_pos)
+        self.lin_vel + cross_unfused(self.ang_vel, rel_pos)
     }
 
     pub const fn clear_accum_vels(&mut self) {

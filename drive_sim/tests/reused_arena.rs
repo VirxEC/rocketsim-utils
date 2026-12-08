@@ -35,26 +35,25 @@ fn varied_states() -> Vec<CarState> {
         .enumerate()
         .map(|(i, (((yaw, pos), vel), ang_vel))| {
             let rot_mat = Mat3A::from_quat(Quat::from_rotation_z(yaw));
-            CarState {
-                phys: PhysState {
-                    pos,
-                    rot_mat,
-                    vel,
-                    ang_vel,
-                },
-                boost: 20.0 + i as f32 * 12.0,
-                controls: drive_sim::CarControls {
-                    throttle: if i % 2 == 0 { 0.7 } else { -0.4 },
-                    steer: (i as f32 * 0.3).sin(),
-                    boost: i % 3 == 0,
-                    handbrake: i % 4 == 0,
-                },
-                time_since_boosted: i as f32 * 0.05,
-                is_boosting: i % 3 == 0,
-                boosting_time: i as f32 * 0.02,
-                handbrake_val: (i as f32 * 0.2).min(1.0),
-                ..CarState::DEFAULT
-            }
+            let mut state = CarState::DEFAULT;
+            state.phys = PhysState {
+                pos,
+                rot_mat,
+                vel,
+                ang_vel,
+            };
+            state.boost = 20.0 + i as f32 * 12.0;
+            state.controls = drive_sim::CarControls {
+                throttle: if i % 2 == 0 { 0.7 } else { -0.4 },
+                steer: (i as f32 * 0.3).sin(),
+                boost: i % 3 == 0,
+                handbrake: i % 4 == 0,
+            };
+            state.time_since_boosted = i as f32 * 0.05;
+            state.is_boosting = i % 3 == 0;
+            state.boosting_time = i as f32 * 0.02;
+            state.handbrake_val = (i as f32 * 0.2).min(1.0);
+            state
         })
         .collect()
 }

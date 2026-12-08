@@ -14,6 +14,8 @@ pub struct DiscreteDynamicsWorld {
     collision_world: CollisionWorld,
     solver: SeqImpulseConstraintSolver,
     gravity: Vec3A,
+    /// True when the arena handles ball drag before the tick pre-phase.
+    ball_drag_pre_applied: bool,
 }
 
 impl DiscreteDynamicsWorld {
@@ -22,6 +24,7 @@ impl DiscreteDynamicsWorld {
             collision_world: CollisionWorld::new(pair_cache, ball_obj),
             solver: SeqImpulseConstraintSolver::default(),
             gravity: Vec3A::ZERO,
+            ball_drag_pre_applied: false,
         }
     }
 
@@ -37,6 +40,11 @@ impl DiscreteDynamicsWorld {
 
     pub fn set_gravity(&mut self, gravity: Vec3A) {
         self.gravity = gravity;
+    }
+
+    /// Record whether the caller already damped the ball for this step.
+    pub fn set_ball_drag_pre_applied(&mut self, applied: bool) {
+        self.ball_drag_pre_applied = applied;
     }
 
     #[inline]
@@ -56,7 +64,9 @@ impl DiscreteDynamicsWorld {
     fn predict_unconstraint_motion(&mut self, time_step: f32) {
         let body = &mut self.collision_world.ball_obj;
 
-        body.apply_damping(time_step);
+        if !self.ball_drag_pre_applied {
+            body.apply_damping(time_step);
+        }
         let predicted_trans = body.predict_integration_trans(time_step);
         body.interp_world_trans = predicted_trans;
     }

@@ -167,19 +167,17 @@ fn main() {
             let path_info = path.get_path_info();
 
             // simulate following the path
-            let car = CarState {
-                phys: PhysState {
-                    pos: start.pos().extend(REST_Z).into(),
-                    vel: Vec3A::ZERO,
-                    ang_vel: Vec3A::ZERO,
-                    rot_mat: mat3a_from_direction(
-                        Vec3A::new(start.rot().cos(), start.rot().sin(), 0.0),
-                        Vec3A::Z,
-                    ),
-                },
-                boost: 100.0,
-                ..CarState::DEFAULT
+            let mut car = CarState::DEFAULT;
+            car.phys = PhysState {
+                pos: start.pos().extend(REST_Z).into(),
+                vel: Vec3A::ZERO,
+                ang_vel: Vec3A::ZERO,
+                rot_mat: mat3a_from_direction(
+                    Vec3A::new(start.rot().cos(), start.rot().sin(), 0.0),
+                    Vec3A::Z,
+                ),
             };
+            car.boost = 100.0;
             arena.set_car_state(car);
 
             let mut frames_elapsed = 0;

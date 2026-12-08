@@ -158,8 +158,11 @@ impl SeqImpulseConstraintSolver {
         self.solver_bodies[FIXED_SOLVER_BODY_ID] = SolverBody::DEFAULT;
     }
 
-    /// Use plain means. Normalize the mean normal. Use a radial lever.
-    /// Use distance `0.0` from the evidence-backed template. Keep first-seen order.
+    /// Emit one synthetic row plus its friction row for the ball.
+    ///
+    /// A single contact keeps the summed normal and lever length. More
+    /// contacts use the normalized sum and the mean lever length. Use a
+    /// radial lever and distance `0.0`.
     fn emit_special_synthetics(&mut self, ball_obj: &SphereRigidBody, time_step: f32) {
         if let Some(acc) = self.tmp_special_accumulator {
             self.push_special_synthetic(ball_obj, &acc, time_step);
@@ -174,10 +177,24 @@ impl SeqImpulseConstraintSolver {
     ) {
         debug_assert!(acc.count > 0);
         let num_samples = acc.count as f32;
-        let mean_normal = (acc.total_normal / num_samples).normalize_or_zero();
-        let mean_lever_len = acc.total_lever_len / num_samples;
-        let mean_friction = acc.total_friction / num_samples;
-        let mean_restitution = acc.total_restitution / num_samples;
+        let inv_count = 1.0 / num_samples;
+        // A single contact keeps the raw summed normal and lever length. Two or
+        // more contacts use the normalized sum and the mean lever length.
+        let mut normal = acc.total_normal;
+        let mut synthetic_distance = acc.total_lever_len;
+        if acc.count > 1 {
+            let l2 = normal.length_squared();
+            normal = if l2 >= f32::EPSILON * f32::EPSILON {
+                normal * (1.0 / l2.sqrt())
+            } else {
+                Vec3A::X
+            };
+            synthetic_distance *= inv_count;
+        }
+        let mean_normal = normal;
+        let mean_lever_len = synthetic_distance;
+        let mean_friction = inv_count * acc.total_friction;
+        let mean_restitution = inv_count * acc.total_restitution;
 
         let [solver_body_a, solver_body_b] = unsafe {
             self.solver_bodies

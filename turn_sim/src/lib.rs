@@ -1,19 +1,26 @@
-use std::f32::consts::FRAC_PI_4;
-
 use glam::{Mat3A, Quat, Vec3A};
 
 use crate::{
+    car::{
+        air_control::{self, BodyAxes},
+        apply_world_torques,
+    },
     car_controls::{CarControls, quantize_air_inputs},
-    consts::car,
-    game_rotation::{game_quat_normalize_scalar, quat_from_basis_columns},
-    quantize::{game_rb_state_quantize_quat, quantize_ang_vel},
+    consts::car as car_consts,
+    game_rotation::{basis_columns_from_quat, quat_from_basis_columns},
+    quantize::{limit_length, quantize_ang_vel, tick_start_quat},
+    ue3::quat_axes,
 };
 
+mod car;
 pub mod car_controls;
 pub mod consts;
 mod game_rotation;
+mod linear_math;
 mod quantize;
 mod shared;
+#[allow(dead_code)]
+mod ue3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Car {
@@ -25,77 +32,59 @@ impl Car {
     #[inline]
     #[must_use]
     pub fn rot_mat(&self) -> Mat3A {
-        Mat3A::from_quat(self.rot)
+        basis_columns_from_quat(self.rot)
     }
 
-    fn clamp_ang_vel(mut ang_vel: Vec3A) -> Vec3A {
-        let ang_vel_len_sq = ang_vel.length_squared();
-        if ang_vel_len_sq > car::MAX_ANG_SPEED * car::MAX_ANG_SPEED {
-            ang_vel = ang_vel / ang_vel_len_sq.sqrt() * car::MAX_ANG_SPEED;
-        }
-        ang_vel
+    fn clamp_ang_vel(ang_vel: Vec3A) -> Vec3A {
+        limit_length(ang_vel, car_consts::MAX_ANG_SPEED)
     }
 
     pub fn step_turn(&mut self, ctrls: CarControls, dt: f32) {
-        self.ang_vel = quantize_ang_vel(Self::clamp_ang_vel(self.ang_vel));
+        // The stored quaternion maps to the current body basis. The tick
+        // start quantizes a quaternion from that basis, exactly as
+        // `quantize_motion` does for a car body.
+        let inertia_basis = basis_columns_from_quat(self.rot);
+        let start_rot = tick_start_quat(inertia_basis);
 
-        // The target uses the tick-start quantized body quaternion for the
-        // air-control axes.
-        let start_rot = game_rb_state_quantize_quat(self.rot);
-        let rot_mat = Mat3A::from_quat(start_rot);
-        let (forward_dir, right_dir, up_dir) = (rot_mat.x_axis, rot_mat.y_axis, rot_mat.z_axis);
+        let quant_ang_vel = quantize_ang_vel(Self::clamp_ang_vel(self.ang_vel));
+        // Reprojection after the tick-start quantization.
+        let body_ang_vel = Self::clamp_ang_vel(quant_ang_vel);
+
+        // The target uses `ue3::quat_axes` of the tick-start quaternion for
+        // the air-control axes.
+        let (forward_dir, right_dir, up_dir) = quat_axes(start_rot);
+        let axes = BodyAxes {
+            forward: forward_dir,
+            right: right_dir,
+            up: up_dir,
+        };
 
         let ctrls = quantize_air_inputs(Vec3A::new(ctrls.pitch, ctrls.yaw, ctrls.roll));
 
-        let dirs = Mat3A::from_cols(
-            -right_dir,   // pitch
-            up_dir,       // yaw
-            -forward_dir, // roll
+        // `turn_sim` has no flip state, so the pitch lock is never active.
+        let [control, damping] = air_control::torques(axes, quant_ang_vel, ctrls, 1.0);
+        let angular_delta = apply_world_torques(inertia_basis, &[control, damping], dt);
+
+        self.ang_vel = (body_ang_vel + Vec3A::ZERO) + angular_delta;
+
+        // The body basis after quantization comes from the quantized
+        // quaternion, not from the previous basis.
+        let mut tick_basis = basis_columns_from_quat(start_rot);
+        let source =
+            quat_from_basis_columns(tick_basis.x_axis, tick_basis.y_axis, tick_basis.z_axis);
+        self.rot = crate::game_rotation::integrate_orientation_from_quat(
+            &mut tick_basis,
+            source,
+            self.ang_vel,
+            dt,
         );
-
-        let torque = if ctrls != Vec3A::ZERO {
-            dirs * (ctrls * car::air_control::TORQUE)
-        } else {
-            Vec3A::ZERO
-        };
-
-        let retain = (Vec3A::ONE - ctrls.abs()).with_z(1.0);
-        let damping =
-            dirs * (dirs.transpose_mul_vec3a(self.ang_vel) * car::air_control::DAMPING * retain);
-
-        let total_torque = (torque - damping) * car::air_control::TORQUE_APPLY_SCALE;
-        self.ang_vel += total_torque * dt;
-
-        self.rot = Self::integrate_transform(start_rot, self.ang_vel, dt);
-
-        self.ang_vel = Self::clamp_ang_vel(self.ang_vel);
     }
 
     #[must_use]
     pub fn integrate_transform(rot: Quat, ang_vel: Vec3A, dt: f32) -> Quat {
-        const ANGULAR_MOTION_THRESHOLD: f32 = FRAC_PI_4;
-
-        let rot_mat = Mat3A::from_quat(rot);
-        let fwd = rot_mat.x_axis;
-        let right = rot_mat.y_axis;
-        let up = rot_mat.z_axis;
-
-        let mut angle = ang_vel.length_squared().sqrt();
-        if angle * dt > ANGULAR_MOTION_THRESHOLD {
-            angle = ANGULAR_MOTION_THRESHOLD / dt;
-        }
-
-        let (sin_half, cos_half) = ((angle * dt) * 0.5).sin_cos();
-        let axis = ang_vel
-            * if angle < 0.001 {
-                dt * 0.5 - (((dt * dt) * dt) * 0.020_833_334 * angle) * angle
-            } else {
-                sin_half / angle
-            };
-
-        let dorn = Quat::from_vec4(axis.extend(cos_half));
-        let current = quat_from_basis_columns(fwd, right, up);
-        game_quat_normalize_scalar(dorn * current, -1.0)
+        let mut basis = basis_columns_from_quat(rot);
+        let source = quat_from_basis_columns(basis.x_axis, basis.y_axis, basis.z_axis);
+        crate::game_rotation::integrate_orientation_from_quat(&mut basis, source, ang_vel, dt)
     }
 }
 

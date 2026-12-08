@@ -102,6 +102,37 @@ impl OverlappingPairCache {
         &self.overlapping_pair_array
     }
 
+    /// Remove a pair with no manifold without changing the order of other pairs.
+    /// The caller must first verify that `table_idx` names a retained pair.
+    pub(super) fn remove_provisional_pair(
+        &mut self,
+        handles: &[BroadphaseProxy],
+        table_idx: usize,
+    ) {
+        let entry = std::mem::take(&mut self.pair_indices[table_idx]);
+        let index = entry as usize - 1;
+        self.overlapping_pair_array.remove(index);
+        for (offset, pair) in self.overlapping_pair_array[index..].iter().enumerate() {
+            let key = Self::table_index(
+                handles[pair.proxy0].unique_id,
+                handles[pair.proxy1].unique_id,
+            );
+            self.pair_indices[key] =
+                u32::try_from(index + offset + 1).expect("pair index overflow");
+        }
+    }
+
+    /// True when the pair-array index holds a retained pair.
+    #[inline]
+    pub(super) fn pair_index_is_set(&self, index: usize) -> bool {
+        index < self.pair_indices.len() && self.pair_indices[index] != 0
+    }
+
+    #[inline]
+    pub(super) fn table_row_base(proxy_id: usize) -> usize {
+        proxy_id * (proxy_id + 1) / 2
+    }
+
     #[inline]
     pub const fn needs_broadphase_collision(
         proxy0: &BroadphaseProxy,

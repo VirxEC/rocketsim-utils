@@ -1,4 +1,4 @@
-use crate::{Car, CarBodyConfig, CarControls, CarState, GameMode, MutatorConfig, consts::UU_TO_BT};
+use crate::{Car, CarBodyConfig, CarControls, CarState, GameMode, MutatorConfig};
 
 #[derive(Clone, Copy)]
 pub struct Arena {
@@ -23,12 +23,7 @@ impl Arena {
             "Tick rate must be between 30 and 120"
         );
 
-        let car = Car::new(
-            &mutator_config,
-            mutator_config.gravity * UU_TO_BT,
-            car_body,
-            1.0 / f32::from(tick_rate),
-        );
+        let car = Car::new(&mutator_config, car_body, 1.0 / f32::from(tick_rate));
 
         Self {
             car,

@@ -40,7 +40,7 @@ fn set_rs_grounded_state(rs_arena: &mut rs::Arena, car_idx: usize, pos: Vec3A, b
     // drive_sim is floor-only: match its grounded start without rebuilding
     // RocketSim's wheel contact history at the new pose.
     state.set_contact_flags(true, [false; 4]);
-    rs_arena.set_car_state_full(car_idx, state);
+    rs_arena.seed_car_state(car_idx, state);
 }
 
 const POS_TOL: f32 = 1.0;

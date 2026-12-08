@@ -72,7 +72,7 @@ fn rot_angle_diff(a: Quat, b: Quat) -> f32 {
 fn assert_turn_close(sim_car: &Car, rs_state: &rs::CarState, tick: usize) {
     let rs_quat = Quat::from_mat3a(&rs_state.phys.rot_mat);
     let rot_diff = rot_angle_diff(sim_car.rot, rs_quat);
-    let ang_vel_diff = (sim_car.ang_vel - clamp_ang_vel(rs_state.phys.ang_vel)).length();
+    let ang_vel_diff = (sim_car.ang_vel - rs_state.phys.ang_vel).length();
     assert!(
         rot_diff < ROT_TOL && ang_vel_diff < ANG_VEL_TOL,
         "turn states diverged at tick {tick}: rot_diff={rot_diff} ang_vel_diff={ang_vel_diff}\n\
@@ -94,7 +94,7 @@ fn run_scenario(
     init_rs();
     let (mut sim_car, rs_state) = initial_states(rot, ang_vel);
     let (mut rs_arena, car_idx) = make_rs_arena();
-    rs_arena.set_car_state_full(car_idx, rs_state);
+    rs_arena.seed_car_state(car_idx, rs_state);
 
     for tick in 0..ticks {
         let controls = schedule(tick);

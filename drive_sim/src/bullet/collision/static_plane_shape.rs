@@ -1,23 +1,25 @@
-use glam::Vec4;
+use glam::Vec3A;
 
 pub struct StaticPlaneShape;
 
 impl StaticPlaneShape {
-    pub fn perform_raycast(sources: &[Vec4; 3], targets: &[Vec4; 3]) -> [Vec4; 3] {
-        let delta = [
-            targets[0] - sources[0],
-            targets[1] - sources[1],
-            targets[2] - sources[2],
-        ];
-
-        let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
-        let hit_fractions = sources[2] / dist;
-        let s = Vec4::ONE - hit_fractions;
-
-        [
-            s * sources[0] + hit_fractions * targets[0],
-            s * sources[1] + hit_fractions * targets[1],
-            s * sources[2] + hit_fractions * targets[2],
-        ]
+    /// Intersect a ray with the flat floor plane at `z = 0`.
+    ///
+    /// This mirrors the static floor fast path of the 0.4.1 vehicle
+    /// raycaster. A ray that points up, starts below the floor, or does not
+    /// reach the floor returns `None`.
+    pub fn perform_raycast(source: Vec3A, target: Vec3A) -> Option<Vec3A> {
+        let delta = target - source;
+        let denom = -delta.z;
+        let numer = source.z;
+        const EPS: f32 = 1.1920929e-7;
+        if EPS < denom && EPS < numer && numer <= denom {
+            let fraction = numer / denom;
+            if (0.0..1.0).contains(&fraction) {
+                let s = 1.0 - fraction;
+                return Some(s * source + fraction * target);
+            }
+        }
+        None
     }
 }

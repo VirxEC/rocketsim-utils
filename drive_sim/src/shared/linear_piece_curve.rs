@@ -13,6 +13,21 @@ pub struct LinearPieceCurve<const N: usize> {
     curve: [LinearPiece; N],
 }
 
+impl<const N: usize> PartialEq for LinearPieceCurve<N> {
+    fn eq(&self, other: &Self) -> bool {
+        let mut i = 0;
+        while i < self.curve.len() {
+            if self.curve[i].max_x != other.curve[i].max_x
+                || self.curve[i].max_y != other.curve[i].max_y
+            {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
 impl<const N: usize> LinearPieceCurve<N> {
     pub const fn new(value_mappings: [(f32, f32); N]) -> Self {
         let mut curve = [LinearPiece {

@@ -70,6 +70,14 @@ impl CollisionDispatcher {
         idx
     }
 
+    /// True when the pair has a retained manifold, even if it has no points.
+    pub fn has_persistent_manifold(&self, body0_idx: usize, body1_idx: usize) -> bool {
+        debug_assert_eq!(body0_idx.min(body1_idx), BALL_BODY_IDX);
+        self.manifold_table
+            .get(body0_idx.max(body1_idx))
+            .is_some_and(|&entry| entry != 0)
+    }
+
     pub fn release_manifold(&mut self, body0_idx: usize, body1_idx: usize) {
         let slot = body0_idx.max(body1_idx);
         let Some(entry) = self.manifold_table.get(slot).copied() else {
@@ -195,10 +203,20 @@ impl CollisionDispatcher {
         // Share the persistent manifold with the solver by index instead
         let active_idx = match (cached_idx, fresh) {
             (Some(cached_idx), Some(fresh_manifold)) => {
+                let sphere_plane =
+                    matches!(rb1.get_collision_shape(), CollisionShapes::StaticPlane(_));
+
+                // The plane algorithm adds the point before it refreshes the
+                // cache. Removing a stale point can move the new point into its slot.
+                if sphere_plane {
+                    self.persistent_manifolds[cached_idx].merge_contact_points(&fresh_manifold);
+                }
                 if !self.persistent_manifolds[cached_idx].point_cache.is_empty() {
                     self.persistent_manifolds[cached_idx].refresh_contact_points(rb0, rb1);
                 }
-                self.persistent_manifolds[cached_idx].merge_contact_points(&fresh_manifold);
+                if !sphere_plane {
+                    self.persistent_manifolds[cached_idx].merge_contact_points(&fresh_manifold);
+                }
                 cached_idx
             }
             (Some(cached_idx), None) => {

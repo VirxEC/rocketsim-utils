@@ -28,6 +28,19 @@ struct HandleEdges {
     max: [u16; 3],
 }
 
+#[derive(Clone, Copy)]
+struct PlaneBounds {
+    handle: usize,
+    /// Cached proxy ID so a reconcile step does not reload the proxy.
+    unique_id: u32,
+    min: [u16; 3],
+    max: [u16; 3],
+    /// The only finite axis for an axis-aligned plane. `3` means all axes.
+    axis: u8,
+    /// Pair-table row base for `unique_id`.
+    table_base: usize,
+}
+
 /// Axis sweep broadphase.
 ///
 /// Handle 0 is the sentinel. Live handles start at 1.
@@ -42,6 +55,7 @@ pub(super) struct AxisSweep3 {
     world_aabb_min: Vec3A,
     quantize: Vec3A,
     pair_cache: OverlappingPairCache,
+    plane_bounds: Vec<PlaneBounds>,
 }
 
 impl AxisSweep3 {
@@ -81,6 +95,7 @@ impl AxisSweep3 {
             world_aabb_min,
             quantize,
             pair_cache: OverlappingPairCache::default(),
+            plane_bounds: Vec::new(),
         }
     }
 
@@ -92,6 +107,111 @@ impl AxisSweep3 {
     #[inline]
     pub(super) fn retained_pairs(&self) -> &[BroadphasePair] {
         self.pair_cache.retained_pairs()
+    }
+
+    pub(super) fn cache_exact_plane_bounds(
+        &mut self,
+        handle: usize,
+        exact_aabb: crate::shared::Aabb,
+    ) {
+        let unique_id = self.handles[handle].unique_id;
+        let finite = [
+            exact_aabb.min.x != f32::MIN || exact_aabb.max.x != f32::MAX,
+            exact_aabb.min.y != f32::MIN || exact_aabb.max.y != f32::MAX,
+            exact_aabb.min.z != f32::MIN || exact_aabb.max.z != f32::MAX,
+        ];
+        // A plane shape bounds only its normal axis. Keep the full test for
+        // any other shape or an unexpected second finite axis.
+        let axis = match finite {
+            [true, false, false] => 0,
+            [false, true, false] => 1,
+            [false, false, true] => 2,
+            _ => 3,
+        };
+        self.plane_bounds.push(PlaneBounds {
+            handle,
+            unique_id,
+            min: self.quantize_point(exact_aabb.min, 0),
+            max: self.quantize_point(exact_aabb.max, 1),
+            axis,
+            table_base: OverlappingPairCache::table_row_base(unique_id as usize),
+        });
+    }
+
+    /// Keep the plane's contact threshold for sweep edge events. Use its exact
+    /// bounds to retire the pair.
+    ///
+    /// Retire a pair with a manifold by swapping in the last pair, as in the
+    /// native cache. The padded sweep can also add a provisional pair that the
+    /// exact bounds reject before dispatch. Removing that pair must not change
+    /// the relative order of the surviving pairs.
+    pub(super) fn reconcile_plane_pairs(
+        &mut self,
+        dynamics: impl Iterator<Item = usize>,
+        dispatcher: &mut CollisionDispatcher,
+    ) {
+        if self.plane_bounds.is_empty() {
+            return;
+        }
+
+        for dynamic_handle in dynamics {
+            let edges = self.handle_edges[dynamic_handle];
+            let min = [
+                self.edges[0][usize::from(edges.min[0])].pos,
+                self.edges[1][usize::from(edges.min[1])].pos,
+                self.edges[2][usize::from(edges.min[2])].pos,
+            ];
+            let max = [
+                self.edges[0][usize::from(edges.max[0])].pos,
+                self.edges[1][usize::from(edges.max[1])].pos,
+                self.edges[2][usize::from(edges.max[2])].pos,
+            ];
+            let dynamic_id = self.handles[dynamic_handle].unique_id;
+            let dynamic_table_base = OverlappingPairCache::table_row_base(dynamic_id as usize);
+
+            for index in 0..self.plane_bounds.len() {
+                let plane = self.plane_bounds[index];
+                let overlap = if plane.axis < 3 {
+                    let axis = usize::from(plane.axis);
+                    min[axis] <= plane.max[axis] && plane.min[axis] <= max[axis]
+                } else {
+                    min[0] <= plane.max[0]
+                        && plane.min[0] <= max[0]
+                        && min[1] <= plane.max[1]
+                        && plane.min[1] <= max[1]
+                        && min[2] <= plane.max[2]
+                        && plane.min[2] <= max[2]
+                };
+
+                // The plane row is fixed. Only the dynamic ID decides which
+                // side of the triangular key is the row.
+                let pair_index = if dynamic_id >= plane.unique_id {
+                    dynamic_table_base + plane.unique_id as usize
+                } else {
+                    plane.table_base + dynamic_id as usize
+                };
+                let present = self.pair_cache.pair_index_is_set(pair_index);
+
+                if overlap {
+                    if !present {
+                        self.add_pair(dynamic_handle as u16, plane.handle as u16);
+                    }
+                    continue;
+                }
+
+                let dynamic_obj = self.handles[dynamic_handle].client_obj_idx;
+                let plane_obj = self.handles[plane.handle].client_obj_idx;
+                if !present {
+                    // A seed can restore a manifold without its broadphase pair.
+                    dispatcher.release_manifold(dynamic_obj, plane_obj);
+                } else if dispatcher.has_persistent_manifold(dynamic_obj, plane_obj) {
+                    self.remove_pair(dynamic_handle as u16, plane.handle as u16, dispatcher);
+                } else {
+                    self.pair_cache
+                        .remove_provisional_pair(&self.handles, pair_index);
+                }
+            }
+        }
     }
 
     /// Add a handle and return its 1-based handle index.

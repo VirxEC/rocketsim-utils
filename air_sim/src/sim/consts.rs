@@ -1,3 +1,5 @@
+use glam::Vec3A;
+
 pub struct PhysicsCoefs {
     pub friction: f32,
     pub restitution: f32,
@@ -8,6 +10,45 @@ pub(crate) const BT_TO_UU: f32 = 50.0;
 
 /// Unreal Units (2cm) to `BulletPhysics` Units (1m) conversion scale
 pub(crate) const UU_TO_BT: f32 = 1.0 / 50.0;
+
+/// Convert an imported linear value from Unreal units to Bullet units.
+///
+/// The direct product can round away low bits, so that multiplying the
+/// result by [`BT_TO_UU`] does not return the input. If the direct product
+/// does not round-trip, this function tries the two nearest floats and
+/// returns the first one that does. If none round-trips, it returns the
+/// direct product.
+#[inline]
+#[must_use]
+pub(crate) fn uu_to_bt_round_trip(value: f32) -> f32 {
+    let bt = value * UU_TO_BT;
+    if bt * BT_TO_UU == value {
+        return bt;
+    }
+
+    let up = bt.next_up();
+    if up * BT_TO_UU == value {
+        return up;
+    }
+
+    let down = bt.next_down();
+    if down * BT_TO_UU == value {
+        return down;
+    }
+
+    bt
+}
+
+/// Apply [`uu_to_bt_round_trip`] to each component.
+#[inline]
+#[must_use]
+pub(crate) fn uu_to_bt_round_trip_vec(value: Vec3A) -> Vec3A {
+    Vec3A::new(
+        uu_to_bt_round_trip(value.x),
+        uu_to_bt_round_trip(value.y),
+        uu_to_bt_round_trip(value.z),
+    )
+}
 
 /// The z-velocity added by gravity each second
 pub const GRAVITY_Z: f32 = -650.0;
@@ -30,9 +71,12 @@ pub mod car {
         pub const USED_PER_SECOND: f32 = 33.3;
         /// Minimum time we can be boosting for
         pub const MIN_TIME: f32 = 0.1;
+        /// uu/s for vel (on the ground, also used airborne)
+        pub const ACCEL_GROUND: f32 = 2975.0 / 3.0;
         /// uu/s for vel (airborne, paired with ground)
-        pub const ACCEL_AIR: f32 = 2975.0 / 3.0;
-        pub const SPAWN_AMOUNT: f32 = MAX / 3.0;
+        pub const ACCEL_AIR: f32 = ACCEL_GROUND;
+        /// Spawn boost is a literal 33.3, not `MAX / 3`.
+        pub const SPAWN_AMOUNT: f32 = 33.3;
         /// Amount of boost recharged per second when recharging
         pub const RECHARGE_PER_SECOND: f32 = 10.0;
         /// Delay after the car stops boosting
@@ -67,6 +111,7 @@ pub mod car {
         use glam::Vec3A;
 
         pub const Z_DAMP_120: f32 = 0.35;
+        pub const Z_DAMP_MIN_SPEED: f32 = 1.0e-4;
         pub const Z_DAMP_START: f32 = 0.15;
         pub const Z_DAMP_END: f32 = 0.21;
         pub const TORQUE_TIME: f32 = 0.65;
@@ -91,7 +136,18 @@ pub mod car {
 
         pub const TORQUE: Vec3A = Vec3A::new(130., 95., 400.);
         pub const DAMPING: Vec3A = Vec3A::new(30., 20., 50.);
-        pub const TORQUE_APPLY_SCALE: f32 = 2.0 * PI / (1 << 16) as f32 * 1000.0;
+
+        const ROTATOR_TO_RAD: f32 = 2.0 * PI / (1 << 16) as f32;
+        pub(crate) const TORQUE_UNIT_SCALE: f32 = 1000.0;
+        pub const TORQUE_APPLY_SCALE: f32 = ROTATOR_TO_RAD * TORQUE_UNIT_SCALE;
+        pub(crate) const DAMPING_RAD: Vec3A = {
+            let [pitch, yaw, roll] = DAMPING.to_array();
+            Vec3A::new(
+                pitch * ROTATOR_TO_RAD,
+                yaw * ROTATOR_TO_RAD,
+                roll * ROTATOR_TO_RAD,
+            )
+        };
     }
 
     pub mod spawn {

@@ -6,6 +6,7 @@ use super::{bvh_triangle_mesh_shape::BvhTriangleMeshShape, static_plane_shape::S
 use crate::shared::Aabb;
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum CollisionShapes {
     StaticPlane(StaticPlaneShape),
     TriangleMesh(Arc<BvhTriangleMeshShape>),

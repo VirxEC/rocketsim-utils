@@ -1,5 +1,3 @@
-use std::f32::consts::TAU;
-
 use glam::{Vec2, Vec3A};
 
 use crate::{
@@ -9,8 +7,12 @@ use crate::{
         dynamics::sphere_rigid_body::{Impulse, SphereRigidBody, SphereRigidBodyConstructionInfo},
         linear_math::angle::Angle,
     },
-    consts::{UU_TO_BT, dropshot, heatseeker},
-    sim::consts,
+    consts::{BT_TO_UU, UU_TO_BT, dropshot, heatseeker, uu_to_bt_round_trip_vec},
+    shared::math::powf,
+    sim::{
+        consts,
+        quantize::{position_uu, velocity_uu},
+    },
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -65,13 +67,21 @@ impl Ball {
     }
 
     pub fn set_state(&mut self, rb: &mut SphereRigidBody, state: BallState) {
-        rb.set_world_trans(state.phys.pos * UU_TO_BT);
+        self.state = state;
+
+        // Report the uu value that maps back to the stored BT value, as the
+        // per-tick update does. This keeps an imported state stable.
+        let pos_bt = uu_to_bt_round_trip_vec(self.state.phys.pos);
+        let vel_bt = uu_to_bt_round_trip_vec(self.state.phys.vel);
+        self.state.phys.pos = pos_bt * BT_TO_UU;
+        self.state.phys.vel = vel_bt * BT_TO_UU;
+
+        rb.set_world_trans(pos_bt);
         rb.interp_world_trans = rb.get_world_trans();
 
-        rb.set_lin_vel(state.phys.vel * UU_TO_BT);
-        rb.set_ang_vel(state.phys.ang_vel);
+        rb.set_lin_vel(vel_bt);
+        rb.set_ang_vel(self.state.phys.ang_vel);
         rb.clear_accum_vels();
-        self.state = state;
     }
 
     pub(crate) fn pre_tick_update(&mut self, rb: &mut SphereRigidBody, game_mode: GameMode) {
@@ -81,7 +91,16 @@ impl Ball {
                     return;
                 }
 
-                let vel_angle = Angle::from(self.state.vel);
+                // A wheel can push the ball after the tick-start snap.
+                // Use the pushed velocity without snapping it again.
+                let body_vel = rb.lin_vel * BT_TO_UU;
+                let ball_vel = if body_vel == self.state.phys.vel {
+                    velocity_uu(body_vel)
+                } else {
+                    body_vel
+                };
+                let ball_pos = position_uu(self.state.phys.pos);
+                let vel_angle = Angle::from(ball_vel);
 
                 // Determine angle to goal
                 let goal_target_pos = Vec3A::new(
@@ -89,13 +108,14 @@ impl Ball {
                     heatseeker::TARGET_Y * f32::from(self.state.hs_info.y_target_dir),
                     heatseeker::TARGET_Z,
                 );
-                let angle_to_goal = Angle::from(goal_target_pos - self.state.phys.pos);
+                let angle_to_goal = Angle::from(goal_target_pos - ball_pos);
 
                 // Find difference between target angle and current angle
-                let delta_angle = angle_to_goal - vel_angle;
+                let mut delta_angle = angle_to_goal - vel_angle;
+                delta_angle.normalize_fix();
 
                 // Determine speed ratio
-                let cur_speed = self.state.phys.vel.length();
+                let cur_speed = ball_vel.length();
                 let speed_ratio = cur_speed / heatseeker::MAX_SPEED;
 
                 let mut new_angle = vel_angle;
@@ -104,10 +124,6 @@ impl Ball {
                     delta_angle.yaw * base_interp_factor * heatseeker::HORIZONTAL_BLEND;
                 new_angle.pitch +=
                     delta_angle.pitch * base_interp_factor * heatseeker::VERTICAL_BLEND;
-                new_angle.yaw = new_angle.yaw.rem_euclid(TAU);
-                new_angle.pitch = new_angle
-                    .pitch
-                    .clamp(-heatseeker::MAX_TURN_PITCH, heatseeker::MAX_TURN_PITCH);
                 new_angle.normalize_fix();
 
                 // Limit pitch
@@ -127,6 +143,9 @@ impl Ball {
                 let new_dir = new_angle.get_forward_vec();
                 let new_vel = new_dir * new_speed;
                 rb.set_lin_vel(new_vel * UU_TO_BT);
+                // Keep the steered velocity for the same-tick world bounce. The
+                // next finish overwrites it with the solved velocity.
+                self.state.phys.vel = new_vel;
 
                 self.state.hs_info.time_since_hit += consts::TICK_TIME;
             }
@@ -171,6 +190,10 @@ impl Ball {
         }
     }
 
+    /// Copy the solved body motion into the exported state.
+    ///
+    /// This crate keeps the ball active. It does not write activation state or
+    /// a deactivation timer.
     pub(crate) fn finish_physics_tick(&mut self, rb: &mut SphereRigidBody) {
         self.state.phys.vel = rb.lin_vel * consts::BT_TO_UU;
         self.state.phys.ang_vel = rb.ang_vel;
@@ -190,7 +213,9 @@ impl Ball {
 
                 let y_target_dir = f32::from(self.state.hs_info.y_target_dir);
                 let rel_normal_y = normal.y * y_target_dir;
-                let rel_y = self.state.phys.pos.y * y_target_dir;
+                // The per-tick solver sees the tick-start quantized center.
+                let ball_pos = position_uu(self.state.phys.pos);
+                let rel_y = ball_pos.y * y_target_dir;
                 if rel_normal_y <= -heatseeker::WALL_BOUNCE_CHANGE_Y_NORMAL
                     && rel_y >= ARENA_EXTENT.y - heatseeker::WALL_BOUNCE_CHANGE_Y_THRESH
                 {
@@ -199,20 +224,23 @@ impl Ball {
 
                     let goal_target_pos = Vec3A::new(
                         0.0,
-                        heatseeker::TARGET_Y * y_target_dir,
+                        heatseeker::TARGET_Y * f32::from(self.state.hs_info.y_target_dir),
                         heatseeker::TARGET_Z,
                     );
 
+                    // Use the damped steered velocity and the tick-start center,
+                    // as the per-tick solver does at the wall contact.
+                    let damping_scale = powf((1.0 - rb.linear_damping).max(0.0), consts::TICK_TIME);
+                    let ball_vel = self.state.phys.vel * UU_TO_BT * damping_scale * BT_TO_UU;
+
                     // Add wall bounce impulse
-                    let dir_to_goal = (goal_target_pos - self.state.phys.pos).normalize_or_zero();
+                    let dir_to_goal = (goal_target_pos - ball_pos).normalize_or_zero();
 
                     let bounce_dir = dir_to_goal * (1.0 - heatseeker::WALL_BOUNCE_UP_FRAC)
                         + Vec3A::Z * heatseeker::WALL_BOUNCE_UP_FRAC;
-                    let bounce_impulse = bounce_dir
-                        * self.state.phys.vel.length()
-                        * heatseeker::WALL_BOUNCE_FORCE_SCALE;
-
-                    rb.add_impulse(Impulse::Linear(bounce_impulse * UU_TO_BT), false, true);
+                    let bounce_impulse =
+                        bounce_dir * ball_vel.length() * heatseeker::WALL_BOUNCE_FORCE_SCALE;
+                    rb.add_impulse(Impulse::Linear(bounce_impulse * UU_TO_BT), false, false);
                 }
             }
             GameMode::Snowday => todo!(),

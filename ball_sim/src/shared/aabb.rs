@@ -35,7 +35,7 @@ impl Aabb {
     #[inline]
     #[must_use]
     pub fn intersects(&self, rhs: &Self) -> bool {
-        self.min.cmple(rhs.max).all() && self.max.cmpge(rhs.min).all()
+        (self.min.cmple(rhs.max) & self.max.cmpge(rhs.min)).all()
     }
 
     /// Finds the point inside the AABB nearest to the given point

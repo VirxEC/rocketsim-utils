@@ -3,12 +3,14 @@ use glam::Vec3A;
 use super::{contact_solver_info, solver_body::SolverBody};
 use crate::bullet::{
     collision::narrowphase::manifold_point::ManifoldPoint,
-    dynamics::sphere_rigid_body::SphereRigidBody,
+    dynamics::sphere_rigid_body::SphereRigidBody, linear_math::cross_unfused,
 };
 
 fn bullet_dot(vec0: Vec3A, vec1: Vec3A) -> f32 {
+    // Sum the three products from left to right. The other association changes
+    // the last bits of the solver rows and the final contact response.
     let result = vec0 * vec1;
-    result.x + (result.y + result.z)
+    (result.x + result.y) + result.z
 }
 
 #[inline]
@@ -137,9 +139,9 @@ impl SolverConstraint {
         time_step: f32,
     ) {
         let denom0 = rb0.map_or(0.0, |rb| {
-            let torque_axis = rel_pos1.cross(cp.normal_world_on_b);
+            let torque_axis = cross_unfused(rel_pos1, cp.normal_world_on_b);
             self.angular_component_a = ball_inv_inertia_mul(rb, torque_axis);
-            let vec = self.angular_component_a.cross(rel_pos1);
+            let vec = cross_unfused(self.angular_component_a, rel_pos1);
             let denom = rb.inv_mass + cp.normal_world_on_b.dot(vec);
             self.contact_normal_1 = cp.normal_world_on_b;
             self.rel_pos1_cross_normal = torque_axis;
@@ -147,9 +149,9 @@ impl SolverConstraint {
         });
 
         let denom1 = rb1.map_or(0.0, |rb| {
-            let torque_axis = rel_pos2.cross(cp.normal_world_on_b);
+            let torque_axis = cross_unfused(rel_pos2, cp.normal_world_on_b);
             self.angular_component_b = ball_inv_inertia_mul(rb, -torque_axis);
-            let vec = (-self.angular_component_b).cross(rel_pos2);
+            let vec = cross_unfused(-self.angular_component_b, rel_pos2);
             let denom = rb.inv_mass + cp.normal_world_on_b.dot(vec);
             self.contact_normal_2 = -cp.normal_world_on_b;
             self.rel_pos2_cross_normal = -torque_axis;
@@ -158,12 +160,11 @@ impl SolverConstraint {
 
         self.jac_diag_ab_inv = contact_solver_info::SOR / (denom0 + denom1);
 
-        let inv_time_step = 1.0 / time_step;
         let penetration = cp.distance_1;
         let positional_error = if penetration > 0.0 {
             0.0
         } else {
-            -penetration * contact_solver_info::ERP_2 * inv_time_step
+            (-penetration * contact_solver_info::ERP_2) / time_step
         };
         let penetration_impulse = positional_error * self.jac_diag_ab_inv;
         self.rhs_penetration =
@@ -187,7 +188,6 @@ impl SolverConstraint {
         time_step: f32,
         apply_warmstart: bool,
     ) {
-        let inv_time_step = 1.0 / time_step;
         let erp = contact_solver_info::ERP_2;
         self.applied_impulse = if apply_warmstart {
             cp.applied_impulse * contact_solver_info::WARMSTARTING_FACTOR
@@ -196,9 +196,9 @@ impl SolverConstraint {
         };
 
         let (denom0, vel0, vel_1_dot_n) = rb0.map_or((0.0, Vec3A::ZERO, 0.0), |rb| {
-            let torque_axis = rel_pos1.cross(cp.normal_world_on_b);
+            let torque_axis = cross_unfused(rel_pos1, cp.normal_world_on_b);
             self.angular_component_a = ball_inv_inertia_mul(rb, torque_axis);
-            let vec = self.angular_component_a.cross(rel_pos1);
+            let vec = cross_unfused(self.angular_component_a, rel_pos1);
             let denom = rb.inv_mass + cp.normal_world_on_b.dot(vec);
             let vel = rb.get_vel_in_local_point(rel_pos1);
 
@@ -224,9 +224,9 @@ impl SolverConstraint {
         });
 
         let (denom1, vel1, vel_2_dot_n) = rb1.map_or((0.0, Vec3A::ZERO, 0.0), |rb| {
-            let torque_axis = rel_pos2.cross(cp.normal_world_on_b);
+            let torque_axis = cross_unfused(rel_pos2, cp.normal_world_on_b);
             self.angular_component_b = ball_inv_inertia_mul(rb, -torque_axis);
-            let vec = (-self.angular_component_b).cross(rel_pos2);
+            let vec = cross_unfused(-self.angular_component_b, rel_pos2);
             let denom = rb.inv_mass + cp.normal_world_on_b.dot(vec);
             let vel = rb.get_vel_in_local_point(rel_pos2);
             self.contact_normal_2 = -cp.normal_world_on_b;
@@ -260,7 +260,7 @@ impl SolverConstraint {
         let positional_error = if penetration > 0.0 {
             0.0
         } else {
-            -penetration * erp * inv_time_step
+            (-penetration * erp) / time_step
         };
 
         let rel_vel = vel_1_dot_n + vel_2_dot_n;
@@ -286,10 +286,10 @@ impl SolverConstraint {
     ) {
         let (vel_1_dot_n, denom1) = rb0.map_or((0.0, 0.0), |rb| {
             self.contact_normal_1 = normal_axis;
-            self.rel_pos1_cross_normal = rel_pos1.cross(self.contact_normal_1);
+            self.rel_pos1_cross_normal = cross_unfused(rel_pos1, self.contact_normal_1);
             self.angular_component_a = ball_inv_inertia_mul(rb, self.rel_pos1_cross_normal);
 
-            let vec = self.angular_component_a.cross(rel_pos1);
+            let vec = cross_unfused(self.angular_component_a, rel_pos1);
             let denom = rb.inv_mass + normal_axis.dot(vec);
 
             let vel_dot_n = self
@@ -302,10 +302,10 @@ impl SolverConstraint {
 
         let (vel_2_dot_n, denom2) = rb1.map_or((0.0, 0.0), |rb| {
             self.contact_normal_2 = -normal_axis;
-            self.rel_pos2_cross_normal = rel_pos2.cross(self.contact_normal_2);
+            self.rel_pos2_cross_normal = cross_unfused(rel_pos2, self.contact_normal_2);
             self.angular_component_b = ball_inv_inertia_mul(rb, self.rel_pos2_cross_normal);
 
-            let vec = (-self.angular_component_b).cross(rel_pos2);
+            let vec = cross_unfused(-self.angular_component_b, rel_pos2);
             let denom = rb.inv_mass + normal_axis.dot(vec);
 
             let vel_dot_n = self

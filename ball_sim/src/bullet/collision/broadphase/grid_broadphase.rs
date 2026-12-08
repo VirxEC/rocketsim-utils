@@ -11,6 +11,8 @@ use crate::{
     shared::Aabb,
 };
 
+const BALL_BODY_IDX: usize = 0;
+
 /// Pair broadphase for the ball-only world.
 ///
 /// The ball is the only dynamic handle; all other handles are static arena
@@ -19,6 +21,8 @@ use crate::{
 pub struct GridBroadphase {
     axis_sweep: AxisSweep3,
     ball_handle: usize,
+    /// Scratch indices for ball-only static contact order.
+    dispatch_order: Vec<usize>,
 }
 
 impl GridBroadphase {
@@ -26,6 +30,7 @@ impl GridBroadphase {
         Self {
             axis_sweep: AxisSweep3::new(),
             ball_handle: 0,
+            dispatch_order: Vec::with_capacity(32),
         }
     }
 
@@ -45,6 +50,7 @@ impl GridBroadphase {
     pub fn create_static_proxy(
         &mut self,
         aabb: Aabb,
+        exact_plane_aabb: Option<Aabb>,
         client_obj_idx: usize,
         dispatcher: &mut CollisionDispatcher,
     ) -> usize {
@@ -54,11 +60,17 @@ impl GridBroadphase {
             collision_filter_mask: CollisionFilterGroups::ALL ^ CollisionFilterGroups::Static,
             unique_id: 0,
         };
-        self.axis_sweep.add_handle(aabb, proxy, dispatcher)
+        let handle = self.axis_sweep.add_handle(aabb, proxy, dispatcher);
+        if let Some(exact_aabb) = exact_plane_aabb {
+            self.axis_sweep.cache_exact_plane_bounds(handle, exact_aabb);
+        }
+        handle
     }
 
     pub fn set_aabb(&mut self, aabb: Aabb, dispatcher: &mut CollisionDispatcher) {
         self.axis_sweep.set_aabb(self.ball_handle, aabb, dispatcher);
+        self.axis_sweep
+            .reconcile_plane_pairs([self.ball_handle].into_iter(), dispatcher);
     }
 
     pub fn process_all_overlapping_pairs(
@@ -68,13 +80,54 @@ impl GridBroadphase {
         dispatcher: &mut CollisionDispatcher,
         contact_added_callback: &mut ArenaContactTracker,
     ) {
-        let handles = self.axis_sweep.handles();
-        // The ball handle is allocated after every static handle, so the
-        // pair cache always stores it as `proxy1` (ordered by unique ID).
-        for pair in self.axis_sweep.retained_pairs() {
-            debug_assert_eq!(pair.proxy1, self.ball_handle);
-            let other = &handles[pair.proxy0];
-            dispatcher.near_callback(ball_obj, collision_objs, other, contact_added_callback);
+        let Self {
+            axis_sweep,
+            ball_handle,
+            dispatch_order,
+        } = self;
+        let handles = axis_sweep.handles();
+        let pairs = axis_sweep.retained_pairs();
+
+        let other_proxy = |pair: &crate::bullet::collision::broadphase::BroadphasePair| {
+            if pair.proxy0 == *ball_handle {
+                pair.proxy1
+            } else {
+                pair.proxy0
+            }
+        };
+
+        // Dispatch static contacts in component order when only the ball can
+        // move. The sweep can retain these pairs in a different order as its
+        // edges move. Dispatch order affects the split impulses.
+        if pairs.len() <= 1 {
+            for pair in pairs {
+                dispatcher.near_callback(
+                    ball_obj,
+                    collision_objs,
+                    &handles[other_proxy(pair)],
+                    contact_added_callback,
+                );
+            }
+            return;
+        }
+
+        let ball_idx = BALL_BODY_IDX;
+        dispatch_order.clear();
+        dispatch_order.extend(0..pairs.len());
+        dispatch_order.sort_by_key(|&i| {
+            let pair = &pairs[i];
+            let a = handles[pair.proxy0].client_obj_idx;
+            let b = handles[pair.proxy1].client_obj_idx;
+            if a == ball_idx { b } else { a }
+        });
+        for &i in dispatch_order.iter() {
+            let pair = &pairs[i];
+            dispatcher.near_callback(
+                ball_obj,
+                collision_objs,
+                &handles[other_proxy(pair)],
+                contact_added_callback,
+            );
         }
     }
 }

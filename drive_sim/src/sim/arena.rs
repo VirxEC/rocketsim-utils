@@ -1,7 +1,9 @@
 use crate::{
     BoostPadConfig, BoostPadGrid, BoostPadState, Car, CarBodyConfig, CarControls, CarState,
-    GameMode, MutatorConfig, bullet::dynamics::discrete_dynamics_world::DiscreteDynamicsWorld,
-    consts, sim::BoostPad,
+    GameMode, MutatorConfig,
+    bullet::dynamics::discrete_dynamics_world::DiscreteDynamicsWorld,
+    consts,
+    sim::{BoostPad, car::tick::CarTickConfig},
 };
 
 #[derive(Clone, Debug)]
@@ -77,21 +79,18 @@ impl Arena {
     pub fn step_tick(&mut self) {
         self.bullet_world.clear_accum_forces();
 
-        self.bullet_world.collision_obj.limit_vels(
-            consts::car::MAX_SPEED * consts::UU_TO_BT,
-            consts::car::MAX_ANG_SPEED,
-        );
-        crate::sim::quantize::quantize(&mut self.bullet_world.collision_obj);
-        self.car.state.phys.vel = self.bullet_world.collision_obj.lin_vel * consts::BT_TO_UU;
-        self.car.state.phys.ang_vel = self.bullet_world.collision_obj.ang_vel;
+        let car_config = CarTickConfig::new(&self.mutator_config, self.tick_time);
 
+        let pad_grid = self.boost_pad_grid.as_ref();
+        self.car.prepare_tick_start(&mut self.bullet_world, |pos| {
+            pad_grid.and_then(|grid| grid.snapped_end_position(pos))
+        });
+
+        let pre = self.car.pre_tick_begin(&mut self.bullet_world, &car_config);
         self.car
-            .pre_tick_update(&mut self.bullet_world, &self.mutator_config, self.tick_time);
+            .pre_tick_finish(&mut self.bullet_world, &car_config, pre);
 
-        self.bullet_world.step_simulation(
-            self.mutator_config.gravity * consts::UU_TO_BT,
-            self.tick_time,
-        );
+        self.bullet_world.step_simulation(self.tick_time);
 
         self.car
             .finish_physics_tick(&mut self.bullet_world.collision_obj);

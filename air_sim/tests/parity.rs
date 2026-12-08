@@ -154,7 +154,7 @@ fn aerial_free_flight_parity() {
     sim_state.phys.vel = Vec3A::new(400.0, 0.0, 0.0);
     sim.set_car_state(sim_state);
 
-    rs_arena.set_car_state_full(car_idx, to_rs_state(&sim_state));
+    rs_arena.seed_car_state(car_idx, to_rs_state(&sim_state));
 
     for tick in 0..130 {
         let mut controls = CarControls::DEFAULT;
@@ -194,7 +194,7 @@ fn aerial_dodge_parity() {
     sim_state.air_time_since_jump = 0.2;
     sim.set_car_state(sim_state);
 
-    rs_arena.set_car_state_full(car_idx, to_rs_state(&sim_state));
+    rs_arena.seed_car_state(car_idx, to_rs_state(&sim_state));
 
     for tick in 0..120 {
         let mut controls = CarControls::DEFAULT;
@@ -233,7 +233,7 @@ fn aerial_boost_parity() {
     sim_state.boost = 100.0;
     sim.set_car_state(sim_state);
 
-    rs_arena.set_car_state_full(car_idx, to_rs_state(&sim_state));
+    rs_arena.seed_car_state(car_idx, to_rs_state(&sim_state));
 
     for tick in 0..150 {
         let mut controls = CarControls::DEFAULT;
@@ -275,7 +275,7 @@ fn aerial_forward_flip_parity() {
     sim_state.air_time_since_jump = 0.2;
     sim.set_car_state(sim_state);
 
-    rs_arena.set_car_state_full(car_idx, to_rs_state(&sim_state));
+    rs_arena.seed_car_state(car_idx, to_rs_state(&sim_state));
 
     for tick in 0..150 {
         let mut controls = CarControls::DEFAULT;
@@ -318,7 +318,7 @@ fn aerial_backflip_cancel_parity() {
     sim_state.air_time_since_jump = 0.2;
     sim.set_car_state(sim_state);
 
-    rs_arena.set_car_state_full(car_idx, to_rs_state(&sim_state));
+    rs_arena.seed_car_state(car_idx, to_rs_state(&sim_state));
 
     for tick in 0..150 {
         let mut controls = CarControls::DEFAULT;
@@ -355,7 +355,7 @@ fn aerial_yaw_roll_parity() {
     sim_state.phys.vel = Vec3A::new(500.0, 200.0, 0.0);
     sim.set_car_state(sim_state);
 
-    rs_arena.set_car_state_full(car_idx, to_rs_state(&sim_state));
+    rs_arena.seed_car_state(car_idx, to_rs_state(&sim_state));
 
     for tick in 0..150 {
         let mut controls = CarControls::DEFAULT;
@@ -397,7 +397,7 @@ fn aerial_double_jump_window_parity() {
     sim_state.air_time_since_jump = 0.2;
     sim.set_car_state(sim_state);
 
-    rs_arena.set_car_state_full(car_idx, to_rs_state(&sim_state));
+    rs_arena.seed_car_state(car_idx, to_rs_state(&sim_state));
 
     for tick in 0..120 {
         let mut controls = CarControls::DEFAULT;
@@ -438,7 +438,7 @@ fn aerial_ang_vel_clamp_parity() {
     sim_state.phys.ang_vel = Vec3A::new(12.0, -9.0, 6.0);
     sim.set_car_state(sim_state);
 
-    rs_arena.set_car_state_full(car_idx, to_rs_state(&sim_state));
+    rs_arena.seed_car_state(car_idx, to_rs_state(&sim_state));
 
     for tick in 0..120 {
         let controls = CarControls::DEFAULT;

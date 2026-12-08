@@ -1,6 +1,7 @@
 use std::{
     io::{Cursor, Result as IoResult},
     num::Wrapping,
+    sync::Arc,
 };
 
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -8,6 +9,8 @@ use glam::Vec3A;
 use log::info;
 
 use crate::bullet::collision::shapes::triangle_mesh::TriangleMesh;
+
+mod goal_frames;
 
 pub const COLLISION_MESH_BASE_PATH: &str = "./collision_meshes/";
 pub const COLLISION_MESH_FILE_EXTENSION: &str = "cmf";
@@ -18,6 +21,19 @@ pub const COLLISION_MESH_FILE_EXTENSION: &str = "cmf";
 /// 5120 UU back-wall plane (BT_TO_UU is 50). Only goal components use a
 /// non-zero translation. All other components stay at identity.
 pub const GOAL_COMPONENT_TRANSLATION_BT: f32 = 102.4;
+
+/// Exact component-local mesh data for a known goal component.
+///
+/// `vertices` must be in the same order as the mesh vertices. `translation`
+/// must be used with these vertices. World vertices and the mesh hash do not
+/// change.
+#[derive(Debug, Clone)]
+pub struct CollisionMeshLocalFrame {
+    /// Rigid-body translation that must be used with these vertices.
+    pub translation: Vec3A,
+    /// Component-local vertices in mesh vertex order.
+    pub vertices: Vec<Vec3A>,
+}
 
 trait FromCursor {
     fn from_cursor(bytes: &mut Cursor<&[u8]>) -> IoResult<Self>
@@ -40,6 +56,7 @@ pub struct CollisionMeshFile {
     indices: Vec<usize>,
     vertices: Vec<Vec3A>,
     hash: u32,
+    local_frame: Option<Arc<CollisionMeshLocalFrame>>,
 }
 
 impl CollisionMeshFile {
@@ -105,6 +122,7 @@ impl CollisionMeshFile {
         }
 
         let hash = Self::calculate_hash(&indices, &vertices);
+        let local_frame = goal_frames::from_cmf(hash, bytes.get_ref(), &vertices).map(Arc::new);
 
         info!("\tLoaded {num_vertices} verts and {num_tris} tris, hash: {hash:#x}");
 
@@ -112,6 +130,7 @@ impl CollisionMeshFile {
             indices,
             vertices,
             hash,
+            local_frame,
         })
     }
 
@@ -119,13 +138,16 @@ impl CollisionMeshFile {
         TriangleMesh::new(&self.vertices, &self.indices)
     }
 
-    /// Geometric goal-component test. Use the world-vertex AABB center on
-    /// the Y axis. North/south goal halves center at |y| ~ 103.4 BT, past
-    /// the 102.4 BT back-wall plane. All other Soccar components center at
-    /// |y| <= 84.5 BT. Select only by geometry, never by scenario, tick,
-    /// or triangle ID. Start with north/south only because only their
-    /// transforms are proven.
+    /// Geometric goal-component test. Use the exact local frame when the
+    /// mesh is one of the known stock goal components. Otherwise use the
+    /// world-vertex AABB center on the Y axis. North/south goal halves center
+    /// at |y| ~ 103.4 BT, past the 102.4 BT back-wall plane. All other Soccar
+    /// components center at |y| <= 84.5 BT. Select only by geometry, never by
+    /// scenario, tick, or triangle ID.
     pub fn component_translation(&self) -> Vec3A {
+        if let Some(frame) = &self.local_frame {
+            return frame.translation;
+        }
         let mut min = Vec3A::splat(f32::MAX);
         let mut max = Vec3A::splat(f32::MIN);
         for v in &self.vertices {
@@ -143,11 +165,15 @@ impl CollisionMeshFile {
     }
 
     /// Build the Bullet triangle mesh in component-local coordinates.
-    /// World vertices and hashes stay unchanged. Local equals world minus
-    /// the component translation. For non-goal components this equals the
-    /// world mesh. The rigid body must carry the translation so world
-    /// geometry stays equal.
+    ///
+    /// Use the exact local vertices if a frame is available. Otherwise
+    /// subtract the component translation from the stored world vertices.
+    /// World vertices and hashes stay unchanged. The rigid body must carry the
+    /// translation so world geometry stays equal.
     pub fn make_bullet_mesh_local(&self) -> TriangleMesh {
+        if let Some(frame) = &self.local_frame {
+            return TriangleMesh::new(&frame.vertices, &self.indices);
+        }
         let translation = self.component_translation();
         if translation == Vec3A::ZERO {
             return self.make_bullet_mesh();

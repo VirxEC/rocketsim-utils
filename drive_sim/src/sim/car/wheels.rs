@@ -1,35 +1,16 @@
 //! Wheel drive inputs, sticky force, and suspension mass distribution.
 
-use glam::{Quat, Vec3A};
+use glam::Vec3A;
 
-use super::{
-    base::Car,
-    car_controls::{quantize_axis_input, quantize_axis_inputs},
-};
+use super::{base::Car, car_controls::quantize_axis_inputs};
 use crate::{
-    bullet::{
-        dynamics::rigid_body::{Impulse, RigidBody},
-        linear_math::QuatExt,
-    },
+    MutatorConfig,
     consts::{
         UU_TO_BT,
         car::{self as car_consts, drive as drive_consts},
-        curves,
+        curves::stock_steering_degrees,
     },
-    shared::LinearPieceCurve,
 };
-
-/// Drive-torque curve indexed by signed forward speed in Unreal units per second.
-///
-/// Keep the negative-speed segments. Evaluating the positive-speed segments
-/// at an absolute speed can change the last output bit.
-const DRIVE_SPEED_TORQUE_FACTOR: LinearPieceCurve<5> = LinearPieceCurve::new([
-    (-1410.0, 0.0),
-    (-1400.0, 0.1),
-    (0.0, 1.0),
-    (1400.0, 0.1),
-    (1410.0, 0.0),
-]);
 
 impl Car {
     /// Keep the target's `f32` operation order to preserve rounding.
@@ -60,22 +41,26 @@ impl Car {
     /// inputs. NaN handling can differ between the forms and targets. Keep
     /// the original vector result for a NaN axis.
     #[inline]
-    fn quantize_wheel_inputs(raw_throttle: f32, raw_steer: f32, quant_throttle: f32) -> (f32, f32) {
+    fn quantize_wheel_inputs(
+        raw_throttle: f32,
+        raw_steer: f32,
+        quant_throttle: f32,
+        quant_steer: f32,
+    ) -> (f32, f32) {
         if raw_throttle.is_nan() || raw_steer.is_nan() {
             let [throttle, steer, _] =
                 quantize_axis_inputs(Vec3A::new(raw_throttle, raw_steer, 0.0)).to_array();
             (throttle, steer)
         } else {
-            (quant_throttle, quantize_axis_input(raw_steer))
+            (quant_throttle, quant_steer)
         }
     }
 
-    pub(super) fn update_wheels(
+    pub(super) fn update_wheel_controls(
         &mut self,
-        rb: &mut RigidBody,
-        gravity: Vec3A,
         forward_speed_uu: f32,
         quant_throttle: f32,
+        quant_steer: f32,
         tick_time: f32,
     ) {
         let handbrake_delta = if self.state.controls.handbrake {
@@ -87,13 +72,18 @@ impl Car {
 
         let mut real_brake = 0.0;
         let raw_throttle = self.state.controls.throttle;
-        let (proc_throttle, proc_steer) =
-            Self::quantize_wheel_inputs(raw_throttle, self.state.controls.steer, quant_throttle);
+        let (proc_throttle, proc_steer) = Self::quantize_wheel_inputs(
+            raw_throttle,
+            self.state.controls.steer,
+            quant_throttle,
+            quant_steer,
+        );
 
         let real_throttle = proc_throttle;
 
         let abs_forward_speed_uu = forward_speed_uu.abs();
         let mut engine_throttle = real_throttle;
+
         if !self.state.controls.handbrake {
             if real_throttle.abs() > drive_consts::THROTTLE_DEADZONE {
                 if abs_forward_speed_uu > drive_consts::STOPPING_FORWARD_VEL
@@ -115,53 +105,64 @@ impl Car {
             }
         }
 
-        const ENGINE_FORCE_UU: f32 = 288_000.0;
-        const BRAKE_FORCE_UU: f32 = 10_500.0;
         let drive_speed_scale = if engine_throttle != 0.0 {
-            DRIVE_SPEED_TORQUE_FACTOR.get_output(forward_speed_uu)
+            drive_consts::DRIVE_SPEED_TORQUE_FACTOR.get_output(forward_speed_uu)
         } else {
             1.0
         };
 
         let drive_engine_force =
-            ((drive_speed_scale * (engine_throttle * ENGINE_FORCE_UU)) * 0.25) * UU_TO_BT;
-        let drive_brake_force = ((real_brake * BRAKE_FORCE_UU) * 0.25) * UU_TO_BT;
-        self.bullet_vehicle.engine_force = drive_engine_force;
-        self.bullet_vehicle.brake = drive_brake_force;
+            ((drive_speed_scale * (engine_throttle * drive_consts::ENGINE_FORCE_UU)) * 0.25)
+                * UU_TO_BT;
+        let drive_brake_force = ((real_brake * drive_consts::BRAKE_FORCE_UU) * 0.25) * UU_TO_BT;
 
-        let mut steer_angle = curves::STEER_ANGLE_FROM_SPEED.get_output(abs_forward_speed_uu);
-        if self.state.handbrake_val != 0.0 {
-            steer_angle += (curves::POWERSLIDE_STEER_ANGLE_FROM_SPEED
-                .get_output(abs_forward_speed_uu)
-                - steer_angle)
-                * self.state.handbrake_val;
+        for wheel in &mut self.bullet_vehicle.wheels {
+            wheel.engine_force = drive_engine_force;
+            wheel.brake = drive_brake_force;
         }
 
-        steer_angle *= proc_steer;
-        let steering_orn =
-            Quat::from_axis_angle_simd(rb.get_world_trans().matrix3.z_axis, steer_angle);
-        self.bullet_vehicle.steering_orn[0] = steering_orn;
-        self.bullet_vehicle.steering_orn[1] = steering_orn;
+        let steer_angle = if proc_steer == 0.0 {
+            // Zero steer needs no curve work. Positive zero keeps the bits stable.
+            0.0
+        } else {
+            let steer = &self.config.steer_angle_curve;
+            let powerslide = &self.config.powerslide_steer_angle_curve;
+            let degrees = stock_steering_degrees(steer, powerslide);
+            let (steer, powerslide) = degrees.unwrap_or((steer, powerslide));
+            let mut angle = steer.get_output(abs_forward_speed_uu);
+            let handbrake = self.state.handbrake_val;
+            if handbrake != 0.0 {
+                angle += (powerslide.get_output(abs_forward_speed_uu) - angle) * handbrake;
+            }
+            let angle = angle * proc_steer;
+            if degrees.is_some() {
+                angle.to_radians()
+            } else {
+                angle
+            }
+        };
 
-        // fresh raycast contact must not produce sticky force within its own tick
-        if self.sticky_gate_prev {
-            const UPWARDS_DIR: Vec3A = Vec3A::Z;
+        self.bullet_vehicle.wheels[0].steer_angle = steer_angle;
+        self.bullet_vehicle.wheels[1].steer_angle = steer_angle;
+    }
 
-            // Sticky keeps the quantized throttle gate. The target folds
-            // the full-stick amount into one expression.
-            let full_stick = proc_throttle != 0.0
-                || abs_forward_speed_uu > car_consts::drive::STOPPING_FORWARD_VEL;
-            let sticky_base = 0.5;
-            let sticky_full = sticky_base + 1.0;
-            let sticky_target = if full_stick { sticky_full } else { sticky_base };
-            let sticky_force_scale =
-                UPWARDS_DIR.z.abs() * (sticky_base - sticky_target) + sticky_target;
+    pub(super) fn sticky_force(
+        &self,
+        upwards_dir: Vec3A,
+        forward_speed_uu: f32,
+        throttle: f32,
+        mutators: &MutatorConfig,
+    ) -> Vec3A {
+        let full_stick =
+            throttle != 0.0 || forward_speed_uu.abs() > car_consts::drive::STOPPING_FORWARD_VEL;
+        let sticky_base = 0.5;
+        let sticky_full = sticky_base + 1.0;
+        let sticky_target = if full_stick { sticky_full } else { sticky_base };
+        let sticky_force_scale =
+            upwards_dir.z.abs() * (sticky_base - sticky_target) + sticky_target;
+        let gravity_z = mutators.gravity.z;
+        let sticky_accel = -gravity_z.abs() * sticky_force_scale;
 
-            rb.add_impulse(
-                Impulse::Linear(UPWARDS_DIR * sticky_force_scale * -gravity.z.abs() * tick_time),
-                false,
-                true,
-            );
-        }
+        ((upwards_dir * sticky_accel) * UU_TO_BT) * car_consts::MASS_BT
     }
 }

@@ -20,6 +20,20 @@ pub struct CarState {
     pub handbrake_val: f32,
     /// First two are front
     pub wheels_with_contact: [bool; 4],
+    /// Internal boost amount in `0..1` units.
+    ///
+    /// `boost` stays the public `0..100` value. This field keeps the extra
+    /// bits that a drain, recharge, or pickup needs for an exact repeat.
+    /// Reconcile it with [`CarState::car_boost_amount`].
+    pub(crate) boost_amount: f32,
+    /// Grounded flag from the last wheel pass.
+    pub(crate) is_on_ground: bool,
+    /// Position at the start of the current tick, in Unreal units.
+    pub(crate) tick_start_pos: Vec3A,
+    /// Linear velocity at the start of the current tick, in Unreal units.
+    pub(crate) tick_start_vel: Vec3A,
+    /// Rotation basis at the start of the current tick.
+    pub(crate) tick_start_basis: Mat3A,
 }
 
 impl Default for CarState {
@@ -43,7 +57,36 @@ impl CarState {
         boosting_time: 0.0,
         handbrake_val: 0.0,
         wheels_with_contact: [false; 4],
+        boost_amount: car::boost::SPAWN_AMOUNT / 100.0,
+        is_on_ground: true,
+        tick_start_pos: Vec3A::ZERO,
+        tick_start_vel: Vec3A::ZERO,
+        tick_start_basis: Mat3A::IDENTITY,
     };
+}
+
+impl CarState {
+    /// Internal boost amount in `0..1` units.
+    ///
+    /// Returns the stored amount when it matches the public `boost` value.
+    /// Otherwise it returns `boost / 100`, so a caller that wrote `boost`
+    /// directly still gets the intended amount.
+    pub(crate) fn car_boost_amount(&self) -> f32 {
+        let amount = self.boost_amount;
+        if amount * 100.0 == self.boost {
+            amount
+        } else {
+            self.boost / 100.0
+        }
+    }
+
+    /// Set the internal amount and derive the public `boost` value from it.
+    ///
+    /// This keeps `boost` in `0..100` for every step that uses the amount.
+    pub(crate) fn set_car_boost_amount(&mut self, amount: f32) {
+        self.boost_amount = amount;
+        self.boost = amount * 100.0;
+    }
 }
 
 impl Deref for CarState {

@@ -2,14 +2,17 @@ use glam::Vec3A;
 
 use crate::{
     BoostPad, BoostPadConfig, CarBodyConfig, CarState, MutatorConfig,
-    consts::boost_pads,
+    bullet::linear_math::cross_unfused,
+    consts::{BT_TO_UU, UU_TO_BT, boost_pads},
     shared::{Aabb, bvh},
+    sim::quantize::position_uu,
 };
 
 struct MembershipProcessor<'a> {
     all_pads: &'a mut [BoostPad],
     pad_idx: Option<usize>,
-    car_pos: Vec3A,
+    from_bt: Vec3A,
+    to_bt: Vec3A,
 }
 
 impl bvh::ProcessNode for MembershipProcessor<'_> {
@@ -18,33 +21,71 @@ impl bvh::ProcessNode for MembershipProcessor<'_> {
             return; // Already found a pad to give boost from, no need to check more
         }
 
-        let pad = &mut self.all_pads[pad_idx];
-        if overlaps_values(pad.config().pos, pad.cyl_radius, self.car_pos) {
-            pad.touching = true;
+        if sweep_hits_cylinder(&self.all_pads[pad_idx], self.from_bt, self.to_bt) {
+            self.all_pads[pad_idx].touching = true;
             self.pad_idx = Some(pad_idx);
         }
     }
 }
 
-fn overlaps_values(pad_pos: Vec3A, radius: f32, pos: Vec3A) -> bool {
-    let dist_sq_2d = pad_pos.truncate().distance_squared(pos.truncate());
-    dist_sq_2d < radius.powi(2) && (pos.z - pad_pos.z).abs() <= boost_pads::CYL_HEIGHT
+/// Test the swept car path against a pad pickup cylinder in Bullet units.
+///
+/// A pad uses a render-frame sample. A car with no horizontal path cannot
+/// enter a cylinder by sweeping, so a still car does not acquire a pad.
+fn sweep_hits_cylinder(pad: &BoostPad, from_bt: Vec3A, to_bt: Vec3A) -> bool {
+    let center = pad.sweep_center_bt();
+    let radius_bt = pad.cyl_radius_bt();
+    let half_z_bt = boost_pads::SWEEP_HALF_HEIGHT_BT;
+
+    let mut s0 = 0.0f32;
+    let mut s1 = 1.0f32;
+    let z0 = from_bt.z - center.z;
+    let dz = to_bt.z - from_bt.z;
+    if dz.abs() < 1e-7 {
+        if z0.abs() >= half_z_bt {
+            return false;
+        }
+    } else {
+        let ta = (-half_z_bt - z0) / dz;
+        let tb = (half_z_bt - z0) / dz;
+        s0 = s0.max(ta.min(tb));
+        s1 = s1.min(ta.max(tb));
+    }
+
+    let ax = from_bt.x - center.x;
+    let ay = from_bt.y - center.y;
+    let dx = to_bt.x - from_bt.x;
+    let dy = to_bt.y - from_bt.y;
+    let a = dx * dx + dy * dy;
+    let b = ax * dx + ay * dy;
+    let c = ax * ax + ay * ay - radius_bt * radius_bt;
+    if a < 1e-12 {
+        return false;
+    }
+    let disc = b * b - a * c;
+    if disc <= 0.0 {
+        return false;
+    }
+    let root = disc.sqrt();
+    let enter = s0.max((-b - root) / a);
+    enter < s1.min((-b + root) / a)
 }
 
-fn hitbox_overlaps_pad_box(
-    pad_pos: Vec3A,
-    box_radius: f32,
-    car_center: Vec3A,
-    car_state: &CarState,
-) -> bool {
+fn overlaps_values(pad: &BoostPad, pos: Vec3A) -> bool {
+    let pad_pos = pad.config().pos;
+    let dist_sq_2d = pad_pos.truncate().distance_squared(pos.truncate());
+    dist_sq_2d < pad.cyl_radius_sq() && (pos.z - pad_pos.z).abs() <= boost_pads::CYL_HEIGHT
+}
+
+fn hitbox_overlaps_pad_box(pad: &BoostPad, car_center: Vec3A, car_state: &CarState) -> bool {
     // The arena hardcodes the Octane body config.
     let config = CarBodyConfig::OCTANE;
     let rot = car_state.phys.rot_mat;
     let center = car_center + rot * config.hitbox_pos_offset;
     let car_axes = [rot.x_axis, rot.y_axis, rot.z_axis];
     let car_half = config.hitbox_size * 0.5;
-    let pad_half = Vec3A::new(box_radius, box_radius, boost_pads::BOX_HEIGHT);
-    let delta = center - pad_pos;
+    let pad_half = pad.pad_half();
+    let delta = center - pad.config().pos;
     let world_axes = [Vec3A::X, Vec3A::Y, Vec3A::Z];
 
     for axis in world_axes
@@ -53,7 +94,7 @@ fn hitbox_overlaps_pad_box(
         .chain(car_axes.into_iter().flat_map(|car_axis| {
             world_axes
                 .into_iter()
-                .map(move |world_axis| car_axis.cross(world_axis))
+                .map(move |world_axis| cross_unfused(car_axis, world_axis))
         }))
     {
         if axis.length_squared() <= f32::EPSILON {
@@ -78,6 +119,31 @@ fn hitbox_overlaps_pad_box(
     true
 }
 
+/// Retained pad sampling state for the single car.
+#[derive(Debug, Clone, Copy)]
+struct CarPadSample {
+    /// Previous frame sample position, in Bullet units.
+    frame_bt: Vec3A,
+    /// True when `frame_bt` holds a sample.
+    frame_valid: bool,
+    /// Last processed end position, in Unreal units.
+    last_end_uu: Vec3A,
+    /// True when `last_end_uu` holds an end position.
+    last_end_valid: bool,
+    /// Quantized end position. Reused as the next tick start.
+    last_end_quantized: Vec3A,
+}
+
+impl CarPadSample {
+    const UNSET: Self = Self {
+        frame_bt: Vec3A::ZERO,
+        frame_valid: false,
+        last_end_uu: Vec3A::ZERO,
+        last_end_valid: false,
+        last_end_quantized: Vec3A::ZERO,
+    };
+}
+
 #[derive(Debug, Clone)]
 pub struct BoostPadGrid {
     pub bvh_tree: bvh::Tree,
@@ -85,6 +151,7 @@ pub struct BoostPadGrid {
     pub max_pad_z: f32,
     /// The only car can touch one pad at a time.
     touching_pad: Option<usize>,
+    sample: CarPadSample,
 }
 
 impl BoostPadGrid {
@@ -135,20 +202,52 @@ impl BoostPadGrid {
             all_pads,
             max_pad_z: all_aabb.max.z,
             touching_pad: None,
+            sample: CarPadSample::UNSET,
         }
     }
 
-    pub(crate) fn update_membership(&mut self, car_state: &CarState, tick_time: f32) {
-        // Tests the car's position halfway through the tick,
-        // so a pickup can land on this tick or the next.
-        // Keep the native pad volumes, but probe at the same phase.
-        let car_pos = car_state.phys.pos - car_state.phys.vel * (0.5 * tick_time);
+    /// Reuse the pad sample's position snap when the raw position matches.
+    pub(crate) fn snapped_end_position(&self, pos: Vec3A) -> Option<Vec3A> {
+        (self.sample.last_end_valid && self.sample.last_end_uu == pos)
+            .then_some(self.sample.last_end_quantized)
+    }
+
+    pub(crate) fn update_membership(&mut self, car_state: &CarState, _tick_time: f32) {
+        // Sample the frame midpoint between the quantized tick-start and
+        // current positions. Sweep from the previous sample, or from the
+        // tick start when no sample is retained.
+        let tick_start = car_state.tick_start_pos;
+        let continued = self.sample.last_end_valid && self.sample.last_end_uu == tick_start;
+        let start = if continued {
+            self.sample.last_end_quantized
+        } else {
+            position_uu(tick_start)
+        };
+        let end = position_uu(car_state.phys.pos);
+        let delta = end - start;
+        let frame_uu = start + delta * 0.5;
+        let frame_bt = frame_uu * UU_TO_BT;
+        let from_bt = if self.sample.frame_valid && continued {
+            let previous = self.sample.frame_bt;
+            let moved = frame_bt - previous;
+
+            if moved.length_squared() <= boost_pads::MAX_SWEEP_TRAVEL_SQ_BT {
+                previous
+            } else {
+                frame_bt - delta * UU_TO_BT
+            }
+        } else {
+            frame_bt - delta * UU_TO_BT
+        };
+        self.sample.last_end_uu = car_state.phys.pos;
+        self.sample.last_end_valid = true;
+        self.sample.last_end_quantized = end;
+        self.sample.frame_bt = frame_bt;
+        self.sample.frame_valid = true;
 
         if let Some(pad_idx) = self.touching_pad {
             let pad = &self.all_pads[pad_idx];
-            if overlaps_values(pad.config().pos, pad.cyl_radius, car_pos)
-                || hitbox_overlaps_pad_box(pad.config().pos, pad.box_radius, car_pos, car_state)
-            {
+            if overlaps_values(pad, frame_uu) || hitbox_overlaps_pad_box(pad, frame_uu, car_state) {
                 return; // Membership is unchanged.
             }
 
@@ -156,15 +255,17 @@ impl BoostPadGrid {
             self.touching_pad = None;
         }
 
-        if car_pos.z > self.max_pad_z {
+        if car_state.phys.pos.z > self.max_pad_z {
             return;
         }
 
-        let car_aabb = Aabb::new(car_pos, car_pos);
+        let from_uu = from_bt * BT_TO_UU;
+        let car_aabb = Aabb::new(from_uu.min(frame_uu), from_uu.max(frame_uu));
         let mut processor = MembershipProcessor {
             all_pads: &mut self.all_pads,
             pad_idx: None,
-            car_pos,
+            from_bt,
+            to_bt: frame_bt,
         };
 
         self.bvh_tree
@@ -192,7 +293,17 @@ impl BoostPadGrid {
             return None;
         }
 
-        car_state.boost = (car_state.boost + pad.boost_amount).min(max_boost);
+        // Pad boost uses a `0..1` amount and the tank clamps in the same
+        // units. Convert the configured percent amount once.
+        let pad_amount = pad.boost_amount / 100.0;
+        let amount = (car_state.car_boost_amount() + pad_amount).min(max_boost / 100.0);
+        car_state.set_car_boost_amount(amount);
+
+        // Keep the documented tank cap when `max / 100` rounds upward.
+        if car_state.boost > max_boost {
+            car_state.boost = max_boost;
+        }
+
         pad.gave_boost_tick_count = Some(tick_count as i64);
         Some(pad_idx)
     }

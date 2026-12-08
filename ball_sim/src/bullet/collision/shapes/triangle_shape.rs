@@ -1,6 +1,6 @@
 use glam::Vec3A;
 
-use crate::shared::Aabb;
+use crate::{bullet::linear_math::cross_unfused, shared::Aabb};
 
 pub struct ContactInfo {
     pub result_normal: Vec3A,
@@ -29,6 +29,19 @@ fn segment_sqr_distance(from: Vec3A, to: Vec3A, p: Vec3A, nearest: &mut Vec3A) -
 
     *nearest = from + t * v;
     diff.dot(diff)
+}
+
+/// Face normal from the vertex order `a -> b -> c`.
+///
+/// Normalization multiplies by `1 / length`. Division rounds differently
+/// for some triangles and changes the emitted contact normal by one ULP.
+#[inline]
+fn triangle_normal(a: Vec3A, b: Vec3A, c: Vec3A) -> Vec3A {
+    let e1 = b - a;
+    let e2 = c - a;
+    let n = cross_unfused(e1, e2);
+    let inv_len = 1.0 / (n.x * n.x + n.y * n.y + n.z * n.z).sqrt();
+    Vec3A::new(n.x * inv_len, n.y * inv_len, n.z * inv_len)
 }
 
 /// A triangle made from 3 points.
@@ -60,13 +73,7 @@ impl TriangleShape {
     #[inline]
     /// Create a new triangle from 3 points.
     pub fn new(points: [Vec3A; 3]) -> Self {
-        let edges = [
-            points[1] - points[0],
-            points[2] - points[1],
-            points[0] - points[2],
-        ];
-
-        let normal = edges[0].cross(-edges[2]).normalize();
+        let normal = triangle_normal(points[0], points[1], points[2]);
 
         Self { points, normal }
     }
@@ -75,7 +82,7 @@ impl TriangleShape {
     pub fn normal_length(&self) -> f32 {
         let edge_0 = self.points[1] - self.points[0];
         let edge_2 = self.points[0] - self.points[2];
-        edge_0.cross(-edge_2).length()
+        cross_unfused(edge_0, -edge_2).length()
     }
 
     #[inline]
@@ -91,17 +98,17 @@ impl TriangleShape {
     /// Check if a point projected onto the same place as the triangle
     /// is within the bounds of it.
     pub fn face_contains(&self, n: Vec3A, obj_to_points: &[Vec3A; 3]) -> bool {
-        let c0 = self.edge(0).cross(obj_to_points[0]);
+        let c0 = cross_unfused(self.edge(0), obj_to_points[0]);
         if c0.dot(n) < 0. {
             return false;
         }
 
-        let c1 = self.edge(1).cross(obj_to_points[1]);
+        let c1 = cross_unfused(self.edge(1), obj_to_points[1]);
         if c1.dot(n) < 0. {
             return false;
         }
 
-        let c2 = self.edge(2).cross(obj_to_points[2]);
+        let c2 = cross_unfused(self.edge(2), obj_to_points[2]);
         c2.dot(n) >= 0.
     }
 

@@ -43,6 +43,11 @@ pub struct CarState {
     pub air_time_since_jump: f32,
     /// Goes from 0 to 100
     pub boost: f32,
+    /// Internal boost amount in `0..1` units.
+    ///
+    /// `boost` stays the public `0..100` value. This field keeps the extra
+    /// bits that a drain, recharge, or pickup needs for an exact repeat.
+    pub(crate) boost_amount: f32,
     pub time_since_boosted: f32,
     /// True if we boosted that tick
     ///
@@ -80,6 +85,7 @@ impl CarState {
         air_time: 0.0,
         air_time_since_jump: 0.0,
         boost: crate::sim::consts::car::boost::SPAWN_AMOUNT,
+        boost_amount: crate::sim::consts::car::boost::SPAWN_AMOUNT / 100.0,
         time_since_boosted: 0.0,
         is_boosting: false,
         boosting_time: 0.0,

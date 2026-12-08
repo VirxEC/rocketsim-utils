@@ -1,3 +1,5 @@
+use glam::Vec3A;
+
 pub struct PhysicsCoefs {
     pub friction: f32,
     pub restitution: f32,
@@ -18,8 +20,47 @@ pub const TICK_TIME: f32 = 1.0 / TICK_RATE;
 /// The z-velocity added by gravity each second
 pub const GRAVITY_Z: f32 = -650.0;
 
+/// Convert an imported linear value from Unreal units to Bullet units.
+///
+/// The direct product can round away low bits, so that multiplying the
+/// result by [`BT_TO_UU`] does not return the input. If the direct product
+/// does not round-trip, this function tries the two nearest floats and
+/// returns the first one that does. If none round-trips, it returns the
+/// direct product.
+#[inline]
+#[must_use]
+pub(crate) fn uu_to_bt_round_trip(value: f32) -> f32 {
+    let bt = value * UU_TO_BT;
+    if bt * BT_TO_UU == value {
+        return bt;
+    }
+
+    let up = bt.next_up();
+    if up * BT_TO_UU == value {
+        return up;
+    }
+
+    let down = bt.next_down();
+    if down * BT_TO_UU == value {
+        return down;
+    }
+
+    bt
+}
+
+/// Apply [`uu_to_bt_round_trip`] to each component.
+#[inline]
+#[must_use]
+pub(crate) fn uu_to_bt_round_trip_vec(value: Vec3A) -> Vec3A {
+    Vec3A::new(
+        uu_to_bt_round_trip(value.x),
+        uu_to_bt_round_trip(value.y),
+        uu_to_bt_round_trip(value.z),
+    )
+}
+
 pub mod arena {
-    use glam::Vec3A;
+    use glam::{Vec2, Vec3A};
 
     use super::PhysicsCoefs;
     use crate::{GameMode, shared::Aabb};
@@ -49,6 +90,70 @@ pub mod arena {
             Vec3A::new(max_x, max_y, max_z),
         )
     }
+
+    /// Contact basis rows for the Soccar ceiling plane.
+    ///
+    /// Keep the small off-axis components for sphere contacts.
+    pub(crate) const SOCCAR_CEILING_BASIS_ROWS: [Vec3A; 3] = [
+        Vec3A::new(
+            -1.0,
+            f32::from_bits(0xb3bb_bd2e),
+            f32::from_bits(0xa809_adec),
+        ),
+        Vec3A::new(
+            f32::from_bits(0xb3bb_bd2e),
+            1.0,
+            f32::from_bits(0x33bb_bd2e),
+        ),
+        Vec3A::new(
+            f32::from_bits(0x9c00_0000),
+            f32::from_bits(0x33bb_bd2e),
+            -1.0,
+        ),
+    ];
+
+    /// Contact basis rows for the Soccar wall with an inward +X normal.
+    pub(crate) const SOCCAR_POS_X_NORMAL_BASIS_ROWS: [Vec3A; 3] =
+        [Vec3A::Z, Vec3A::Y, Vec3A::NEG_X];
+
+    /// Contact basis rows for the Soccar wall with an inward -X normal.
+    ///
+    /// Keep the small off-axis components for sphere contacts.
+    pub(crate) const SOCCAR_NEG_X_NORMAL_BASIS_ROWS: [Vec3A; 3] = [
+        Vec3A::new(
+            f32::from_bits(0x3440_0000),
+            f32::from_bits(0x9cc0_0000),
+            f32::from_bits(0xbf7f_ffff),
+        ),
+        Vec3A::new(f32::from_bits(0x2809_adec), 1.0, 0.0),
+        Vec3A::new(
+            f32::from_bits(0x3f7f_ffff),
+            f32::from_bits(0xa809_adeb),
+            f32::from_bits(0x3440_0000),
+        ),
+    ];
+
+    /// Inward ray normal of the Soccar +X side wall.
+    ///
+    /// The wall ray carries a small Z component. The contact normal stays
+    /// axis aligned. Use the matching basis rows for contacts.
+    pub(crate) const SOCCAR_POS_X_WALL_INWARD_NORMAL: Vec3A = Vec3A::new(
+        f32::from_bits(0xbf7f_ffff),
+        0.0,
+        f32::from_bits(0x3440_0000),
+    );
+
+    /// Identity contact basis rows for the Soccar floor.
+    pub(crate) const SOCCAR_AXIS_ALIGNED_BASIS_ROWS: [Vec3A; 3] = [Vec3A::X, Vec3A::Y, Vec3A::Z];
+
+    /// Origin height of the Soccar side wall planes, in uu.
+    pub(crate) const SOCCAR_SIDE_WALL_ORIGIN_Z_UU: f32 = 992.0;
+
+    /// Distance from midfield to each Soccar goal floor center, in uu.
+    pub(crate) const SOCCAR_GOAL_FLOOR_Y_UU: f32 = 5584.0;
+
+    /// Half extents of a Soccar goal floor in X and Y, in Bullet units.
+    pub(crate) const SOCCAR_GOAL_FLOOR_HALF_EXTENTS_BT: Vec2 = Vec2::new(17.694_72, 8.847_36);
 }
 
 pub mod ball {
@@ -57,7 +162,7 @@ pub mod ball {
 
     #[must_use]
     pub const fn get_radius(game_mode: GameMode) -> f32 {
-        pub const RADIUS_SOCCAR: f32 = 91.25;
+        pub const RADIUS_SOCCAR: f32 = 91.24999;
         pub const RADIUS_HOOPS: f32 = 96.3831;
         pub const RADIUS_DROPSHOT: f32 = 100.2565;
         match game_mode {
@@ -69,7 +174,7 @@ pub mod ball {
     }
 
     /// Ref: <https://www.reddit.com/r/RocketLeague/comments/bmje9l/comment/emxkwrl/?context=3>
-    pub const MASS_BT: f32 = 30.0; // Ball mass divided by 6
+    pub const MASS_BT: f32 = 30.000002; // Ball mass divided by 6
     /// Greater than ball radius because of arena mesh collision margin
     pub const REST_Z: f32 = 93.15;
     /// Ball can never exceed this angular velocity (radians/s)

@@ -14,23 +14,37 @@ const MAGIC: f32 = 8_388_608.0;
 ///
 /// Finite results match [`f32::round_ties_even`] bit for bit. Signed zeros
 /// stay signed. Values at or above `2^23` in magnitude are already integral.
+/// NaN and infinities stay unchanged. NaN payload bits can differ from the
+/// standard function.
+///
+/// The add and subtract use the active floating-point rounding mode. The
+/// default mode is round to nearest even. The arithmetic must not use
+/// extended precision for `f32` values.
 #[inline]
 #[must_use]
 pub(crate) fn round_ties_even(x: f32) -> f32 {
     if x.abs() < MAGIC {
+        // A signed value keeps the addition in a binade with a unit in the
+        // last place.
         let magic = MAGIC.copysign(x);
         let rounded = (x + magic) - magic;
         if rounded == 0.0 {
+            // The add and subtract pair lose the sign of a zero result.
             0.0f32.copysign(x)
         } else {
             rounded
         }
     } else {
+        // Finite values are integral. NaN and infinities stay unchanged.
         x
     }
 }
 
 /// Applies [`round_ties_even`] to each element of a vector.
+///
+/// The vector path handles bounded values. Other values use the scalar
+/// helper. The three elements are independent. Their order does not change
+/// the result.
 #[inline]
 #[must_use]
 pub(crate) fn round_ties_even_vec3a(v: Vec3A) -> Vec3A {

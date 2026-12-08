@@ -1,76 +1,80 @@
-use glam::{Affine3A, Vec3A, Vec4};
+use glam::{Affine3A, Vec3A};
 
 use crate::{
     CarBodyConfig, CarControls, CarState, MutatorConfig,
-    bullet::{
-        collision::BoxShape,
-        dynamics::{
-            discrete_dynamics_world::DiscreteDynamicsWorld,
-            rigid_body::{Impulse, RigidBody},
-            vehicle::{NUM_WHEELS, VehicleRL},
-        },
-    },
-    consts::{BT_TO_UU, UU_TO_BT, bullet_vehicle as vehicle_consts, car as car_consts},
-    sim::{car::car_controls::quantize_axis_input, ue3},
+    bullet::dynamics::{rigid_body::RigidBody, vehicle::VehicleRL},
+    consts::{BT_TO_UU, UU_TO_BT, car as car_consts, uu_to_bt_round_trip_vec},
+    sim::car::{car_controls::quantize_axis_input, tick::CarTickConfig},
 };
 
 #[derive(Clone, Copy, Debug)]
 pub struct Car {
     pub bullet_vehicle: VehicleRL,
     pub state: CarState,
+    pub(super) config: CarBodyConfig,
     pub(super) sticky_gate_prev: bool,
+    pub(super) refresh_sticky_on_step: bool,
+    quantized_controls: QuantizedControls,
+}
+
+/// Quantized driver axes and the raw axes that produced them.
+///
+/// A NaN key forces a new calculation. Both signs of zero quantize to
+/// positive zero, so they can share a stored result.
+#[derive(Clone, Copy, Default, Debug)]
+struct QuantizedControls {
+    throttle_key: f32,
+    steer_key: f32,
+    throttle: f32,
+    steer: f32,
 }
 
 impl Car {
     pub fn new(mutator_config: &MutatorConfig, config: CarBodyConfig) -> (Self, RigidBody) {
-        let child_hitbox_shape = BoxShape::new(config.hitbox_size * UU_TO_BT * 0.5);
+        let child_hitbox_shape = config.collision_shape();
         let local_inertia = child_hitbox_shape.calculate_local_intertia(car_consts::MASS_BT);
 
         let body = RigidBody::new(Vec3A::ZERO, local_inertia, car_consts::MASS_BT);
 
-        let mut bullet_vehicle = VehicleRL::default();
-
-        bullet_vehicle.suspension_force_scale = Vec4::from_array(Self::suspension_strengths(
+        let strengths = Self::suspension_strengths(
             body.inv_mass,
             config.front_wheels.connection_point_offset.x * UU_TO_BT,
             config.back_wheels.connection_point_offset.x * UU_TO_BT,
-        ));
+        );
 
-        for i in 0..NUM_WHEELS {
-            let front = i < 2;
-            let left = i % 2 == 0;
+        let wheel_pairs = config.wheel_setup();
+        let mut bullet_vehicle = VehicleRL::default();
+        for (i, wheel) in bullet_vehicle.wheels.iter_mut().enumerate() {
+            let pair = wheel_pairs[i / 2];
+            let mut connection = pair.connection_point_offset;
+            if i.is_multiple_of(2) {
+                connection.y = -connection.y;
+            }
 
-            let wheel_config = if front {
-                &config.front_wheels
-            } else {
-                &config.back_wheels
-            };
-
-            let radius = wheel_config.wheel_radius;
-            let suspension_rest_length =
-                wheel_config.suspension_rest_length - vehicle_consts::MAX_SUSPENSION_TRAVEL;
-
-            let wheel_ray_start_offset = if left {
-                wheel_config.connection_point_offset * Vec3A::new(1.0, -1.0, 1.0)
-            } else {
-                wheel_config.connection_point_offset
-            } * UU_TO_BT;
-            bullet_vehicle.chassis_connection_point_cs[0][i] = wheel_ray_start_offset.x;
-            bullet_vehicle.chassis_connection_point_cs[1][i] = wheel_ray_start_offset.y;
-            bullet_vehicle.chassis_connection_point_cs[2][i] = wheel_ray_start_offset.z;
-
-            bullet_vehicle.suspension_rest_length_1[i] = suspension_rest_length * UU_TO_BT;
-            bullet_vehicle.wheel_radius[i] = radius * UU_TO_BT;
+            wheel.set_params(
+                connection * UU_TO_BT,
+                pair.suspension_rest_length * UU_TO_BT,
+                pair.wheel_radius * UU_TO_BT,
+                strengths[i],
+            );
         }
+
+        let boost = mutator_config
+            .car_spawn_boost_amount
+            .clamp(0.0, car_consts::boost::MAX);
+        let mut state = CarState::DEFAULT;
+        state.boost = boost;
+        state.boost_amount = boost / 100.0;
+        state.is_on_ground = true;
 
         (
             Self {
                 bullet_vehicle,
-                state: CarState {
-                    boost: mutator_config.car_spawn_boost_amount,
-                    ..Default::default()
-                },
+                state,
+                config,
                 sticky_gate_prev: false,
+                refresh_sticky_on_step: true,
+                quantized_controls: QuantizedControls::default(),
             },
             body,
         )
@@ -80,136 +84,138 @@ impl Car {
         &self.state
     }
 
+    pub const fn get_config(&self) -> &CarBodyConfig {
+        &self.config
+    }
+
     pub const fn set_controls(&mut self, new_controls: CarControls) {
         self.state.controls = new_controls;
     }
 
-    /// Reset transient wheel contacts for planning reuse. Keeps config.
+    /// Quantized throttle and steer for the current controls.
     ///
-    /// Drops cached contacts and the sticky gate so the next tick behaves
-    /// like a fresh arena. Called via `Arena::reset_car_transient_contacts`;
-    /// replay following must NOT call it.
-    pub fn reset_transient_contacts(&mut self) {
-        self.bullet_vehicle.reset_transient_contacts();
-        self.sticky_gate_prev = false;
+    /// The quantizers are pure functions of the raw axes. Reuse the stored
+    /// bytes while an axis keeps its value.
+    pub(super) fn quantized_axes(&mut self) -> (f32, f32) {
+        let (throttle, steer) = (self.state.controls.throttle, self.state.controls.steer);
+        let cache = &mut self.quantized_controls;
+
+        if cache.throttle_key != throttle {
+            cache.throttle_key = throttle;
+            cache.throttle = quantize_axis_input(throttle);
+        }
+
+        if cache.steer_key != steer {
+            cache.steer_key = steer;
+            cache.steer = quantize_axis_input(steer);
+        }
+
+        (cache.throttle, cache.steer)
     }
 
     pub fn set_state(&mut self, rb: &mut RigidBody, state: &CarState) {
-        rb.lin_vel = state.phys.vel * UU_TO_BT;
-        rb.ang_vel = state.phys.ang_vel;
-        rb.set_center_of_mass_trans(Affine3A {
-            matrix3: state.phys.rot_mat,
-            translation: state.phys.pos * UU_TO_BT,
-        });
-        rb.clear_accum_vels();
-
-        // Hidden wheel contacts and the sticky gate carry over, matching live
-        // replay following. Planning reuse must opt into freshness explicitly
-        // via `Arena::reset_car_transient_contacts` (see `is_large_teleport`).
         self.state = *state;
+        self.refresh_sticky_on_step = true;
+        self.sync_state_to_body(rb);
     }
 
-    /// Apply one target boost force.
-    ///
-    /// The target rotates `(1, 0, 0)` by the tick-start quantized body
-    /// quaternion and always uses `boost_accel_ground`.
+    pub(crate) fn sync_state_to_body(&mut self, rb: &mut RigidBody) {
+        // Report the uu value that maps back to the stored BT value, as the
+        // per-tick update does. This keeps an imported state stable.
+        let pos_bt = uu_to_bt_round_trip_vec(self.state.phys.pos);
+        let vel_bt = uu_to_bt_round_trip_vec(self.state.phys.vel);
+        self.state.phys.pos = pos_bt * BT_TO_UU;
+        self.state.phys.vel = vel_bt * BT_TO_UU;
+
+        rb.set_world_trans(Affine3A {
+            matrix3: self.state.phys.rot_mat,
+            translation: pos_bt,
+        });
+
+        rb.lin_vel = vel_bt;
+        rb.ang_vel = self.state.phys.ang_vel;
+        rb.clear_accum_vels();
+        rb.update_inertia_tensor();
+    }
+
+    /// Add boost force using the same acceleration in the air and on the ground.
     fn apply_boost_force(
-        &self,
-        rb: &mut RigidBody,
+        boost_dir: Vec3A,
         mutator_config: &MutatorConfig,
-        tick_time: f32,
+        linear_force: &mut Vec3A,
     ) {
         let mass = car_consts::MASS_BT;
-        let inv_mass = 1.0 / mass;
-        let boost_dir = ue3::quat_rotate(rb.get_world_rot(), Vec3A::X);
-        let force = (boost_dir * (mutator_config.boost_accel_ground * mass)) * UU_TO_BT;
-        rb.add_impulse(Impulse::Linear((force * inv_mass) * tick_time), false, true);
+        *linear_force += (boost_dir * (mutator_config.boost_accel_ground * mass)) * UU_TO_BT;
     }
 
-    fn update_boost(&mut self, rb: &mut RigidBody, mutator_config: &MutatorConfig, tick_time: f32) {
+    pub(super) fn update_boost(
+        &mut self,
+        boost_dir: Vec3A,
+        config: &CarTickConfig<'_>,
+        linear_force: &mut Vec3A,
+    ) {
+        let mutator_config = config.mutators;
+
+        // Update the stored fraction before converting to public boost units.
         if self.state.is_boosting {
-            let cost = mutator_config.boost_used_per_second * tick_time;
-            self.state.boost = (self.state.boost - cost).max(0.0);
+            let amount = (self.state.car_boost_amount() - config.boost_cost).max(0.0);
+            self.state.set_car_boost_amount(amount);
+
             let depleted = self.state.boost == 0.0;
             let latch_expired = !self.state.controls.boost
                 && self.state.boosting_time >= car_consts::boost::MIN_TIME;
+
             if depleted || latch_expired {
                 self.state.is_boosting = false;
                 self.state.boosting_time = 0.0;
-                self.state.time_since_boosted += tick_time;
+                self.state.time_since_boosted += config.tick_time;
 
                 if mutator_config.recharge_boost_enabled
                     && self.state.time_since_boosted >= mutator_config.recharge_boost_delay
                 {
-                    self.state.boost += mutator_config.recharge_boost_per_second * tick_time;
+                    let amount = self.state.car_boost_amount() + config.boost_recharge;
+                    self.state.set_car_boost_amount(amount);
                 }
             } else {
                 self.state.is_boosting = true;
-                self.state.boosting_time += tick_time;
+                self.state.boosting_time += config.tick_time;
                 self.state.time_since_boosted = 0.0;
 
-                self.apply_boost_force(rb, mutator_config, tick_time);
+                Self::apply_boost_force(boost_dir, mutator_config, linear_force);
             }
         } else if self.state.controls.boost && self.state.boost > 0.0 {
             self.state.is_boosting = true;
-            self.state.boosting_time += tick_time;
+            self.state.boosting_time += config.tick_time;
             self.state.time_since_boosted = 0.0;
 
-            self.apply_boost_force(rb, mutator_config, tick_time);
+            Self::apply_boost_force(boost_dir, mutator_config, linear_force);
         } else {
             self.state.is_boosting = false;
             self.state.boosting_time = 0.0;
-            self.state.time_since_boosted += tick_time;
+            self.state.time_since_boosted += config.tick_time;
 
             if mutator_config.recharge_boost_enabled
                 && self.state.time_since_boosted >= mutator_config.recharge_boost_delay
             {
-                self.state.boost += mutator_config.recharge_boost_per_second * tick_time;
+                let amount = self.state.car_boost_amount() + config.boost_recharge;
+                self.state.set_car_boost_amount(amount);
             }
         }
 
-        self.state.boost = self
-            .state
-            .boost
-            .clamp(0.0, mutator_config.car_max_boost_amount);
-    }
+        // Recompute the stored fraction only when the tank cap changes it.
+        if self.state.boost < 0.0 || self.state.boost > mutator_config.car_max_boost_amount {
+            let amount = self
+                .state
+                .boost
+                .clamp(0.0, mutator_config.car_max_boost_amount)
+                / 100.0;
+            self.state.set_car_boost_amount(amount);
 
-    pub fn pre_tick_update(
-        &mut self,
-        collision_world: &mut DiscreteDynamicsWorld,
-        mutator_config: &MutatorConfig,
-        tick_time: f32,
-    ) {
-        self.state.controls = self.state.controls.clamp();
-        let forward_speed_uu = collision_world.collision_obj.get_forward_speed() * BT_TO_UU;
-
-        // Controls do not change until the next tick. The drive, sticky,
-        // and wheel-friction consumers use the same quantized throttle.
-        let quant_throttle = quantize_axis_input(self.state.controls.throttle);
-
-        self.update_wheels(
-            &mut collision_world.collision_obj,
-            mutator_config.gravity * UU_TO_BT,
-            forward_speed_uu,
-            quant_throttle,
-            tick_time,
-        );
-
-        self.update_boost(
-            &mut collision_world.collision_obj,
-            mutator_config,
-            tick_time,
-        );
-
-        self.bullet_vehicle.update(
-            &mut collision_world.collision_obj,
-            tick_time,
-            self.state.handbrake_val,
-            quant_throttle,
-        );
-        let in_contact = self.bullet_vehicle.had_world_contact;
-        self.state.wheels_with_contact = [in_contact; 4];
-        self.sticky_gate_prev = in_contact;
+            // Keep the documented tank cap when `max / 100` rounds upward.
+            if self.state.boost > mutator_config.car_max_boost_amount {
+                self.state.boost = mutator_config.car_max_boost_amount;
+            }
+        }
     }
 
     pub fn finish_physics_tick(&mut self, rb: &mut RigidBody) {

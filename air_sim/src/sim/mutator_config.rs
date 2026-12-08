@@ -8,6 +8,7 @@ pub struct MutatorConfig {
     pub car_mass: f32,
     pub jump_accel: f32,
     pub jump_immediate_force: f32,
+    pub boost_accel_ground: f32,
     pub boost_accel_air: f32,
     pub boost_used_per_second: f32,
     pub car_max_boost_amount: f32,
@@ -34,6 +35,7 @@ impl MutatorConfig {
             car_mass: consts::car::MASS_BT,
             jump_accel: consts::car::jump::ACCEL,
             jump_immediate_force: consts::car::jump::IMMEDIATE_FORCE,
+            boost_accel_ground: consts::car::boost::ACCEL_GROUND,
             boost_accel_air: consts::car::boost::ACCEL_AIR,
             boost_used_per_second: match game_mode {
                 GameMode::Heatseeker => 0.0,

@@ -7,6 +7,7 @@ use crate::{
         collision::{
             broadphase::GridBroadphase,
             narrowphase::persistent_manifold::CONTACT_BREAKING_THRESHOLD,
+            shapes::collision_shape::CollisionShapes,
         },
         dynamics::{rigid_body::RigidBody, sphere_rigid_body::SphereRigidBody},
     },
@@ -46,10 +47,17 @@ impl CollisionWorld {
         let aabb = obj
             .get_collision_shape()
             .get_world_aabb(obj.get_world_trans());
+        let exact_plane_aabb = match obj.get_collision_shape() {
+            CollisionShapes::StaticPlane(plane) => Some(plane.exact_aabb_cache),
+            CollisionShapes::TriangleMesh(_) => None,
+        };
 
-        obj.broadphase_handle =
-            self.broadphase_pair_cache
-                .create_static_proxy(aabb, idx + 1, &mut self.dispatcher1);
+        obj.broadphase_handle = self.broadphase_pair_cache.create_static_proxy(
+            aabb,
+            exact_plane_aabb,
+            idx + 1,
+            &mut self.dispatcher1,
+        );
 
         self.collision_objs.push(obj);
         idx

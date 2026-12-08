@@ -5,17 +5,20 @@ use crate::{
     ARENA_COLLISION_SHAPES, ArenaConfig, ArenaMemWeightMode, BallHitWorldEvent, GameMode,
     MutatorConfig, Team,
     bullet::{
-        collision::{
-            broadphase::GridBroadphase,
-            shapes::{collision_shape::CollisionShapes, static_plane_shape::StaticPlaneShape},
-        },
+        collision::{broadphase::GridBroadphase, shapes::collision_shape::CollisionShapes},
         dynamics::{
             discrete_dynamics_world::DiscreteDynamicsWorld,
             rigid_body::{RigidBody, RigidBodyConstructionInfo},
         },
     },
     consts::{self, BT_TO_UU, TICK_TIME, UU_TO_BT},
-    sim::{Ball, BallState, arena::ArenaEventList},
+    sim::{
+        Ball, BallState,
+        arena::{
+            ArenaEventList,
+            planes::{arena_plane, soccar_goal_floors},
+        },
+    },
 };
 
 #[derive(Clone)]
@@ -109,10 +112,8 @@ impl Arena {
 
         let arena_aabb = consts::arena::get_aabb(game_mode);
 
-        let mut add_plane = |pos_uu: Vec3A, normal: Vec3A| {
-            debug_assert!(normal.is_normalized());
-            let pos_bt = pos_uu * UU_TO_BT;
-            let plane_shape = StaticPlaneShape::new(pos_bt, normal);
+        let mut add_plane = |pos_uu: Vec3A, axis_normal: Vec3A| {
+            let (plane_shape, pos_bt) = arena_plane(game_mode, pos_uu, axis_normal);
 
             Self::add_static_collision_shape(
                 bullet_world,
@@ -140,6 +141,15 @@ impl Arena {
         }
 
         match game_mode {
+            GameMode::Soccar => {
+                for (plane, origin) in soccar_goal_floors() {
+                    Self::add_static_collision_shape(
+                        bullet_world,
+                        CollisionShapes::StaticPlane(plane),
+                        origin,
+                    );
+                }
+            }
             GameMode::Hoops => {
                 // Y walls
                 add_plane(
@@ -226,6 +236,21 @@ impl Arena {
             // Sync the cached state after rigid-body limits.
             self.ball.state.phys.vel = ball_rb.lin_vel * BT_TO_UU;
             self.ball.state.phys.ang_vel = ball_rb.ang_vel;
+
+            // Quantization can put a velocity above its limit again.
+            ball_rb.limit_vels(
+                self.config.mutators.ball_max_speed * UU_TO_BT,
+                consts::ball::MAX_ANG_SPEED,
+            );
+
+            // Apply drag before a wheel ray can push the ball. Heatseeker
+            // steers the ball before applying drag in the world step.
+            let ball_drag_pre_applied = self.config.game_mode != GameMode::Heatseeker;
+            if ball_drag_pre_applied {
+                ball_rb.apply_damping(TICK_TIME);
+            }
+            self.bullet_world
+                .set_ball_drag_pre_applied(ball_drag_pre_applied);
         }
 
         self.ball

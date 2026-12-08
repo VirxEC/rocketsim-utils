@@ -1,386 +1,614 @@
-use glam::{Quat, Vec3A, Vec4};
+use glam::Vec3A;
 
 use crate::{
     bullet::{
         collision::StaticPlaneShape,
-        dynamics::{contact_constraint::resolve_single_bilateral, rigid_body::RigidBody},
+        dynamics::{
+            contact_constraint::{
+                resolve_single_bilateral_fake_ground_at_offset, resolve_single_collision_static,
+            },
+            discrete_dynamics_world::DiscreteDynamicsWorld,
+            rigid_body::RigidBody,
+        },
+        linear_math::{basis_columns_from_quat, cross_unfused},
     },
     consts::{BT_TO_UU, UU_TO_BT, bullet_vehicle, curves},
+    shared::{cosf, reduced_sin_cosf, sinf},
 };
 
 pub const NUM_WHEELS: usize = 4;
-const SUSPENSION_TRAVEL: f32 = bullet_vehicle::MAX_SUSPENSION_TRAVEL * UU_TO_BT;
 
-fn vec_to_simd(vecs: [Vec3A; 4]) -> [Vec4; 3] {
-    [
-        Vec4::new(vecs[0].x, vecs[1].x, vecs[2].x, vecs[3].x),
-        Vec4::new(vecs[0].y, vecs[1].y, vecs[2].y, vecs[3].y),
-        Vec4::new(vecs[0].z, vecs[1].z, vecs[2].z, vecs[3].z),
-    ]
+/// Apply a wheel impulse at a world point.
+///
+/// Apply the world inverse inertia in row order to preserve the rounding of
+/// the angular impulse.
+#[inline]
+fn apply_wheel_impulse(cb: &mut RigidBody, impulse: Vec3A, rel_pos: Vec3A) {
+    cb.lin_vel += impulse * cb.inv_mass;
+    let torque = cross_unfused(rel_pos, impulse);
+    cb.ang_vel += cb.apply_inverse_inertia_world_bt(torque);
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct RaycastInfo {
-    pub hard_point: [Vec4; 3],
-    contact_point: [Vec4; 3],
-    wheel_direction: Vec3A,
+    pub contact_normal: Vec3A,
+    pub contact_point: Vec3A,
+    pub suspension_length: f32,
+    pub impulse: Vec3A,
+    pub is_in_contact_with_world: bool,
+    pub clipped_inv_contact_dot_suspension: f32,
+    pub suspension_relative_vel: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct VehicleRL {
-    pub steering_orn: [Quat; 2],
-    pub raycast_info: RaycastInfo,
-    pub chassis_connection_point_cs: [Vec4; 3],
+#[derive(Clone, Copy, Debug)]
+pub struct WheelInfo {
+    pub raycast_info: Option<RaycastInfo>,
+    pub hard_point: Vec3A,
+    pub axle_dir: Vec3A,
+    pub chassis_connection_point_cs: Vec3A,
+    pub suspension_rest_length_1: f32,
+    pub wheels_radius: f32,
     pub engine_force: f32,
     pub brake: f32,
-    pub suspension_force_scale: Vec4,
-    pub suspension_rest_length_1: Vec4,
-    pub axle_dir: [Vec4; 3],
-    suspension_length: Vec4,
-    suspension_relative_vel: Vec4,
-    pub wheel_radius: Vec4,
-    pub lat_friction: Vec4,
-    pub long_friction: Vec4,
-    impulse: [Vec4; 3],
-    pub had_world_contact: bool,
+    pub steer_angle: f32,
+    pub vel_at_contact_point: Vec3A,
+    pub lat_friction: f32,
+    pub long_friction: f32,
+    pub suspension_force_scale: f32,
+    pub extra_pushback: f32,
+    pub real_ray_length: f32,
 }
 
-impl VehicleRL {
-    /// Reset transient wheel contacts after a teleport. Keep config.
-    pub fn reset_transient_contacts(&mut self) {
-        let chassis_connection = self.chassis_connection_point_cs;
-        let suspension_rest = self.suspension_rest_length_1;
-        let suspension_scale = self.suspension_force_scale;
-        let wheel_radius = self.wheel_radius;
-        *self = Self {
-            chassis_connection_point_cs: chassis_connection,
-            suspension_rest_length_1: suspension_rest,
-            suspension_force_scale: suspension_scale,
-            wheel_radius,
-            ..Default::default()
-        };
-    }
+impl WheelInfo {
+    pub const DEFAULT: Self = Self {
+        raycast_info: None,
+        hard_point: Vec3A::ZERO,
+        axle_dir: Vec3A::ZERO,
+        chassis_connection_point_cs: Vec3A::ZERO,
+        suspension_rest_length_1: 0.0,
+        wheels_radius: 0.0,
+        engine_force: 0.0,
+        brake: 0.0,
+        steer_angle: 0.0,
+        vel_at_contact_point: Vec3A::ZERO,
+        lat_friction: 1.0,
+        long_friction: 1.0,
+        suspension_force_scale: 1.0,
+        extra_pushback: 0.0,
+        real_ray_length: 0.0,
+    };
 
-    fn contact_rel_pos(&self, chassis: &RigidBody) -> [Vec4; 3] {
-        let chassis_pos = chassis.get_world_trans().translation;
-        [
-            self.raycast_info.contact_point[0] - chassis_pos.x,
-            self.raycast_info.contact_point[1] - chassis_pos.y,
-            self.raycast_info.contact_point[2] - chassis_pos.z,
-        ]
-    }
-
-    fn contact_point_vels(&self, chassis: &RigidBody, rel: [Vec4; 3]) -> [Vec4; 3] {
-        let [rel_x, rel_y, rel_z] = rel;
-
-        let avx = Vec4::splat(chassis.ang_vel.x);
-        let avy = Vec4::splat(chassis.ang_vel.y);
-        let avz = Vec4::splat(chassis.ang_vel.z);
-
-        let cross_x = avy * rel_z - avz * rel_y;
-        let cross_y = avz * rel_x - avx * rel_z;
-        let cross_z = avx * rel_y - avy * rel_x;
-
-        [
-            cross_x + chassis.lin_vel.x,
-            cross_y + chassis.lin_vel.y,
-            cross_z + chassis.lin_vel.z,
-        ]
-    }
-
-    fn calc_friction_impulses(
+    pub const fn set_params(
         &mut self,
-        chassis: &RigidBody,
-        rel: [Vec4; 3],
-        contact_vel: [Vec4; 3],
-        time_step: f32,
+        chassis_connection_cs: Vec3A,
+        suspension_rest_length: f32,
+        wheel_radius: f32,
+        suspsension_force_scale: f32,
     ) {
-        const ROLLING_FRICTION_SCALE: f32 = 113.73963;
-        const FRICTION_SCALE: f32 = bullet_vehicle::FRICTION_SCALE;
-        debug_assert_eq!(chassis.mass / 3.0, FRICTION_SCALE);
-        let [rel_x, rel_y, rel_z] = rel;
+        self.chassis_connection_point_cs = chassis_connection_cs;
+        self.suspension_rest_length_1 = suspension_rest_length;
+        self.wheels_radius = wheel_radius;
+        self.suspension_force_scale = suspsension_force_scale;
 
-        let [contact_vel_x, contact_vel_y, contact_vel_z] = contact_vel;
-
-        let [axle_x, axle_y, axle_z] = self.axle_dir;
-        let axle_len = (axle_x * axle_x + axle_y * axle_y + axle_z * axle_z)
-            .sqrt()
-            .max(Vec4::splat(1e-8));
-        let (axle_x, axle_y, axle_z) = (axle_x / axle_len, axle_y / axle_len, axle_z / axle_len);
-        let (mut fwd_x, mut fwd_y) = (-axle_y, axle_x);
-        let fwd_z = Vec4::ZERO;
-        let fwd_len = (fwd_x * fwd_x + fwd_y * fwd_y)
-            .sqrt()
-            .max(Vec4::splat(1e-8));
-        fwd_x /= fwd_len;
-        fwd_y /= fwd_len;
-
-        let rel_vel = contact_vel_x * fwd_x + contact_vel_y * fwd_y + contact_vel_z * fwd_z;
-
-        let side_impulse = resolve_single_bilateral(
-            chassis,
-            rel_x,
-            rel_y,
-            rel_z,
-            contact_vel_x,
-            contact_vel_y,
-            contact_vel_z,
-            axle_x,
-            axle_y,
-            axle_z,
-        );
-
-        let rolling_friction = if self.engine_force == 0.0 {
-            if self.brake == 0.0 {
-                Vec4::ZERO
-            } else {
-                let mut rel_vel = rel_vel;
-                if time_step > 1.0 / 80.0 {
-                    let threshold = 0.8 - (1.0 / (time_step * 150.0));
-                    rel_vel = Vec4::select(
-                        rel_vel.abs().cmplt(Vec4::splat(threshold)),
-                        Vec4::ZERO,
-                        rel_vel,
-                    );
-                }
-
-                (-rel_vel * ROLLING_FRICTION_SCALE)
-                    .clamp(-Vec4::splat(self.brake), Vec4::splat(self.brake))
-            }
-        } else {
-            Vec4::splat(-self.engine_force / FRICTION_SCALE)
-        };
-
-        let total_x = fwd_x * rolling_friction * self.long_friction
-            + axle_x * side_impulse * self.lat_friction;
-        let total_y = fwd_y * rolling_friction * self.long_friction
-            + axle_y * side_impulse * self.lat_friction;
-        let total_z = axle_z * side_impulse * self.lat_friction;
-
-        let scale = Vec4::splat(FRICTION_SCALE);
-        self.impulse[0] = total_x * scale;
-        self.impulse[1] = total_y * scale;
-        self.impulse[2] = total_z * scale;
+        let suspension_travel = bullet_vehicle::MAX_SUSPENSION_TRAVEL * UU_TO_BT;
+        self.real_ray_length =
+            (self.suspension_rest_length_1 + self.wheels_radius) + suspension_travel;
     }
 
-    fn apply_friction_impulses(&self, cb: &mut RigidBody, rel: [Vec4; 3], time_step: f32) {
-        let trans = cb.get_world_trans();
-        let [rel_x, rel_y, rel_z] = rel;
+    pub fn prepare_for_raycast(&mut self, chassis_trans: &glam::Affine3A) -> (Vec3A, Vec3A) {
+        self.hard_point = chassis_trans.transform_point3a(self.chassis_connection_point_cs);
+        let target = self.hard_point - (chassis_trans.matrix3.z_axis * self.real_ray_length);
 
-        let up_x = Vec4::splat(trans.matrix3.z_axis.x);
-        let up_y = Vec4::splat(trans.matrix3.z_axis.y);
-        let up_z = Vec4::splat(trans.matrix3.z_axis.z);
-
-        let contact_up_dot = up_x * rel_x + up_y * rel_y + up_z * rel_z;
-
-        let wheel_rel_x = rel_x - up_x * contact_up_dot;
-        let wheel_rel_y = rel_y - up_y * contact_up_dot;
-        let wheel_rel_z = rel_z - up_z * contact_up_dot;
-
-        let scale = Vec4::splat(time_step);
-        let impulse_x = self.impulse[0] * scale;
-        let impulse_y = self.impulse[1] * scale;
-        let impulse_z = self.impulse[2] * scale;
-
-        cb.apply_impulses(
-            impulse_x,
-            impulse_y,
-            impulse_z,
-            wheel_rel_x,
-            wheel_rel_y,
-            wheel_rel_z,
-        );
+        (self.hard_point, target)
     }
 
-    fn get_raycast_targets(&self) -> [Vec4; 3] {
-        let ray_length = self.suspension_rest_length_1
-            + self.wheel_radius
-            + (SUSPENSION_TRAVEL - bullet_vehicle::SUSPENSION_SUBTRACTION);
-
-        let target_x =
-            self.raycast_info.hard_point[0] + self.raycast_info.wheel_direction.x * ray_length;
-        let target_y =
-            self.raycast_info.hard_point[1] + self.raycast_info.wheel_direction.y * ray_length;
-        let target_z =
-            self.raycast_info.hard_point[2] + self.raycast_info.wheel_direction.z * ray_length;
-
-        [target_x, target_y, target_z]
+    pub fn reset_wheel_suspension(&mut self) {
+        self.extra_pushback = 0.0;
+        self.raycast_info = None;
     }
 
-    fn apply_ray_casts(&mut self, chassis: &RigidBody) {
-        let hard_z = self.raycast_info.hard_point[2];
-        let contact_z = self.raycast_info.contact_point[2];
-
-        let suspension_length = (hard_z - contact_z) - self.wheel_radius;
-
-        let max_suspension_len = self.suspension_rest_length_1 + Vec4::splat(SUSPENSION_TRAVEL);
-        self.suspension_length = suspension_length.min(max_suspension_len);
-
-        let chassis_pos = chassis.get_world_trans().translation;
-        let rel_x = self.raycast_info.contact_point[0] - chassis_pos.x;
-        let rel_y = self.raycast_info.contact_point[1] - chassis_pos.y;
-
-        let cross_z = chassis.ang_vel.x * rel_y - chassis.ang_vel.y * rel_x;
-        self.suspension_relative_vel = cross_z + chassis.lin_vel.z;
-    }
-
-    fn update_wheel_trans(&mut self, chassis: &RigidBody) {
-        let chassis_trans = chassis.get_world_trans();
-        let basis_x = chassis_trans.matrix3.x_axis;
-        let basis_y = chassis_trans.matrix3.y_axis;
-        let basis_z = chassis_trans.matrix3.z_axis;
-
-        let hard_x = self.chassis_connection_point_cs[0] * basis_x.x
-            + self.chassis_connection_point_cs[1] * basis_y.x
-            + self.chassis_connection_point_cs[2] * basis_z.x
-            + chassis_trans.translation.x;
-        let hard_y = self.chassis_connection_point_cs[0] * basis_x.y
-            + self.chassis_connection_point_cs[1] * basis_y.y
-            + self.chassis_connection_point_cs[2] * basis_z.y
-            + chassis_trans.translation.y;
-        let hard_z = self.chassis_connection_point_cs[0] * basis_x.z
-            + self.chassis_connection_point_cs[1] * basis_y.z
-            + self.chassis_connection_point_cs[2] * basis_z.z
-            + chassis_trans.translation.z;
-
-        self.raycast_info.hard_point = [hard_x, hard_y, hard_z];
-        self.raycast_info.wheel_direction = -basis_z;
-
-        let front_axle = self.steering_orn[0] * chassis_trans.matrix3.y_axis;
-        let axle_dirs = [
-            front_axle,
-            front_axle,
-            chassis_trans.matrix3.y_axis,
-            chassis_trans.matrix3.y_axis,
-        ];
-        self.axle_dir = vec_to_simd(axle_dirs);
-    }
-
-    fn refresh_friction_curves(
+    /// Apply one wheel ray result to this wheel.
+    ///
+    /// Returns the contact point offset from the chassis translation. Reuse it
+    /// for the suspension and friction impulses in the same tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_ray_cast(
         &mut self,
         chassis: &RigidBody,
+        chassis_trans: &glam::Affine3A,
+        front_axle_dir: Vec3A,
+        contact_point: Vec3A,
+        contact_normal: Vec3A,
+        time_step: f32,
+        front: bool,
+    ) -> Vec3A {
+        let is_in_contact_with_world = true;
+
+        // `front_axle_dir` is the cached steered axle shared by front
+        // wheels with equal steer angles; wheels with a different angle
+        // get their own axle from the caller.
+        self.axle_dir = if front {
+            front_axle_dir
+        } else {
+            chassis_trans.matrix3.y_axis
+        };
+
+        let up = chassis_trans.matrix3.z_axis;
+        let wheel_trace_len_sq = (self.hard_point - contact_point).dot(up);
+
+        let suspension_travel = bullet_vehicle::MAX_SUSPENSION_TRAVEL * UU_TO_BT;
+        let max_suspension_len = self.suspension_rest_length_1 + suspension_travel;
+
+        let contact_offset = contact_point - chassis_trans.translation;
+        self.vel_at_contact_point = chassis.get_vel_in_local_point(contact_offset);
+
+        let proj_vel = contact_normal.dot(self.vel_at_contact_point);
+        let denom = contact_normal.dot(up);
+
+        let (suspension_relative_vel, clipped_inv_contact_dot_suspension) = if denom > 0.1 {
+            let inv = 1.0 / denom;
+            (proj_vel * inv, inv)
+        } else {
+            (0.0, 10.0)
+        };
+
+        let suspension_length = (wheel_trace_len_sq - self.wheels_radius).min(max_suspension_len);
+
+        self.extra_pushback = 0.0;
+        if is_in_contact_with_world {
+            let ray_pushback_thresh = self.suspension_rest_length_1 + self.wheels_radius
+                - bullet_vehicle::SUSPENSION_SUBTRACTION;
+            if wheel_trace_len_sq < ray_pushback_thresh {
+                let wheel_trace_dist_delta = wheel_trace_len_sq - ray_pushback_thresh;
+
+                let collision_result = resolve_single_collision_static(
+                    chassis,
+                    contact_offset,
+                    self.vel_at_contact_point,
+                    contact_normal,
+                    time_step,
+                    wheel_trace_dist_delta,
+                );
+
+                self.extra_pushback = collision_result / NUM_WHEELS as f32;
+            }
+        }
+
+        self.raycast_info = Some(RaycastInfo {
+            contact_normal,
+            contact_point,
+            suspension_length,
+            impulse: Vec3A::ZERO,
+            is_in_contact_with_world,
+            clipped_inv_contact_dot_suspension,
+            suspension_relative_vel,
+        });
+
+        contact_offset
+    }
+
+    pub fn refresh_friction_curves(
+        &mut self,
+        chassis: &RigidBody,
+        chassis_translation: Vec3A,
+        contact_normal: Vec3A,
         handbrake_val: f32,
         real_throttle: f32,
     ) {
-        let chassis_pos = chassis.get_world_trans().translation;
-        let car_vel = chassis.lin_vel;
-        let car_ang_vel = chassis.ang_vel;
+        let lat_dir = self.axle_dir;
+        let long_dir = cross_unfused(lat_dir, contact_normal);
+        let wheel_delta = self.hard_point - chassis_translation;
+        let cross_vec = (cross_unfused(chassis.ang_vel, wheel_delta) + chassis.lin_vel) * BT_TO_UU;
+        let base_friction = cross_vec.dot(lat_dir).abs();
+        let friction_curve_input = if base_friction > 5.0 {
+            base_friction / (cross_vec.dot(long_dir).abs() + base_friction)
+        } else {
+            0.0
+        };
 
-        let [lat_dir_x, lat_dir_y, lat_dir_z] = self.axle_dir;
+        let mut lat_friction = curves::LAT_FRICTION.get_output(friction_curve_input);
 
-        let wheel_delta_x = self.raycast_info.hard_point[0] - chassis_pos.x;
-        let wheel_delta_y = self.raycast_info.hard_point[1] - chassis_pos.y;
-        let wheel_delta_z = self.raycast_info.hard_point[2] - chassis_pos.z;
-
-        let avx = Vec4::splat(car_ang_vel.x);
-        let avy = Vec4::splat(car_ang_vel.y);
-        let avz = Vec4::splat(car_ang_vel.z);
-
-        let cross_x = avy * wheel_delta_z - avz * wheel_delta_y;
-        let cross_y = avz * wheel_delta_x - avx * wheel_delta_z;
-        let cross_z = avx * wheel_delta_y - avy * wheel_delta_x;
-
-        let cross_vec_x = (cross_x + car_vel.x) * BT_TO_UU;
-        let cross_vec_y = (cross_y + car_vel.y) * BT_TO_UU;
-        let cross_vec_z = (cross_z + car_vel.z) * BT_TO_UU;
-
-        let base_friction =
-            (cross_vec_x * lat_dir_x + cross_vec_y * lat_dir_y + cross_vec_z * lat_dir_z).abs();
-        let long_dot = (cross_vec_x * lat_dir_y - cross_vec_y * lat_dir_x).abs();
-
-        let mut friction_curve_input = base_friction / (long_dot + base_friction);
-        friction_curve_input = Vec4::select(
-            base_friction.cmpge(Vec4::splat(5.0)),
-            friction_curve_input,
-            Vec4::ZERO,
-        );
-
-        let mut lat_friction = [0.0; 4];
-        for i in 0..NUM_WHEELS {
-            lat_friction[i] = curves::LAT_FRICTION.get_output(friction_curve_input[i]);
-        }
-        let mut lat_friction = Vec4::from_array(lat_friction);
-        let mut long_friction = Vec4::ONE;
-
+        let mut long_friction = 1.0;
         if handbrake_val != 0.0 {
-            // HANDBRAKE_LAT_FRICTION_FACTOR is a single point (0, 0.1), so its
-            // output is always 0.1 regardless of input.
-            lat_friction *= 1.0 - 0.9 * handbrake_val;
-
-            let mut handbrake_long_friction = [0.0; 4];
-            for i in 0..NUM_WHEELS {
-                handbrake_long_friction[i] =
-                    curves::HANDBRAKE_LONG_FRICTION_FACTOR.get_output(friction_curve_input[i]);
-            }
-            long_friction *=
-                1.0 + (Vec4::from_array(handbrake_long_friction) - 1.0) * handbrake_val;
+            lat_friction *= 1.0
+                + (curves::HANDBRAKE_LAT_FRICTION_FACTOR.get_output(friction_curve_input) - 1.0)
+                    * handbrake_val;
+            long_friction *= 1.0
+                + (curves::HANDBRAKE_LONG_FRICTION_FACTOR.get_output(friction_curve_input) - 1.0)
+                    * handbrake_val;
         }
 
         if real_throttle == 0.0 {
-            lat_friction *= Vec4::splat(curves::NON_STICKY_SCALE);
-            long_friction *= Vec4::splat(curves::NON_STICKY_SCALE);
+            let non_sticky_scale = curves::NON_STICKY_FRICTION_FACTOR.get_output(contact_normal.z);
+            lat_friction *= non_sticky_scale;
+            long_friction *= non_sticky_scale;
         }
 
         self.lat_friction = lat_friction;
         self.long_friction = long_friction;
     }
 
+    /// Build the world-space friction impulse for one wheel.
+    ///
+    /// `dt_scale` is the time step multiplied by the friction scale. The result
+    /// includes it. `apply_friction_impulses` adds it to the chassis.
+    pub fn calc_friction_impulses(
+        &mut self,
+        chassis: &RigidBody,
+        contact_normal: Vec3A,
+        contact_offset: Vec3A,
+        time_step: f32,
+        dt_scale: f32,
+    ) -> Vec3A {
+        let axle_dir = self.axle_dir;
+
+        let forward_dir = cross_unfused(contact_normal, axle_dir).normalize_or_zero();
+
+        // Lateral friction resolves against a fixed ground body, not the
+        // body that the wheel ray hit.
+        let side_impulse =
+            resolve_single_bilateral_fake_ground_at_offset(chassis, contact_offset, axle_dir);
+
+        let rolling_friction = if self.engine_force == 0.0 {
+            if self.brake == 0.0 {
+                0.0
+            } else {
+                const ROLLING_FRICTION_SCALE: f32 = 113.73963;
+
+                let contact_vel = self.vel_at_contact_point;
+                let mut rel_vel = contact_vel.dot(forward_dir);
+
+                if time_step > 1.0 / 80.0 {
+                    let threshold = 0.8 - (1.0 / (time_step * 150.0));
+                    if rel_vel.abs() < threshold {
+                        rel_vel = 0.0;
+                    }
+                }
+
+                (-rel_vel * ROLLING_FRICTION_SCALE).clamp(-self.brake, self.brake) * dt_scale
+            }
+        } else {
+            -self.engine_force * time_step
+        };
+
+        let roll = rolling_friction * self.long_friction;
+        let side = (side_impulse * dt_scale) * self.lat_friction;
+        forward_dir * roll + axle_dir * side
+    }
+
+    pub fn update_friction_impulse(
+        &mut self,
+        chassis: &RigidBody,
+        contact_offset: Vec3A,
+        time_step: f32,
+        dt_scale: f32,
+    ) {
+        let Some(raycast_info) = self.raycast_info.as_ref() else {
+            return;
+        };
+
+        let contact_normal = raycast_info.contact_normal;
+        let impulse = self.calc_friction_impulses(
+            chassis,
+            contact_normal,
+            contact_offset,
+            time_step,
+            dt_scale,
+        );
+
+        if let Some(raycast_info) = self.raycast_info.as_mut() {
+            raycast_info.impulse = impulse;
+        }
+    }
+
+    /// Add this wheel's suspension impulse to the chassis.
+    ///
+    /// `contact_offset` is the contact point minus the chassis translation.
+    pub fn update_suspension(
+        &mut self,
+        cb: &mut RigidBody,
+        contact_offset: Vec3A,
+        delta_time: f32,
+    ) {
+        let Some(raycast_info) = self.raycast_info.as_ref() else {
+            return;
+        };
+
+        let force = (self.suspension_rest_length_1 - raycast_info.suspension_length)
+            * bullet_vehicle::SUSPENSION_STIFFNESS
+            * raycast_info.clipped_inv_contact_dot_suspension;
+
+        let damping_vel_scale = if raycast_info.suspension_relative_vel < 0.0 {
+            bullet_vehicle::WHEELS_DAMPING_COMPRESSION
+        } else {
+            bullet_vehicle::WHEELS_DAMPING_RELAXATION
+        };
+
+        let mut wheels_suspension_force =
+            force - (damping_vel_scale * raycast_info.suspension_relative_vel);
+        wheels_suspension_force *= self.suspension_force_scale;
+        if wheels_suspension_force <= 0.0 {
+            return;
+        }
+        let base_force_scale = wheels_suspension_force * delta_time + self.extra_pushback;
+
+        let force = raycast_info.contact_normal * base_force_scale;
+        apply_wheel_impulse(cb, force, contact_offset);
+    }
+
+    /// Apply the cached friction impulse to the chassis.
+    ///
+    /// The cached value already includes the time step and friction scale.
+    /// This method adds it at the contact lever arm. A zero impulse is
+    /// skipped because a vector add would change a signed zero in the chassis
+    /// velocity.
+    ///
+    /// `contact_offset` is the contact point minus the chassis translation.
+    pub fn apply_friction_impulses(
+        &self,
+        cb: &mut RigidBody,
+        chassis_trans: &glam::Affine3A,
+        contact_offset: Vec3A,
+    ) {
+        let Some(raycast_info) = self.raycast_info.as_ref() else {
+            return;
+        };
+
+        let impulse = raycast_info.impulse;
+        if (impulse.x * impulse.x + impulse.y * impulse.y) + impulse.z * impulse.z == 0.0 {
+            return;
+        }
+
+        let up = chassis_trans.matrix3.z_axis;
+        let contact_up_dot = up.dot(contact_offset);
+        let wheel_rel_pos = contact_offset - up * contact_up_dot;
+
+        apply_wheel_impulse(cb, raycast_info.impulse, wheel_rel_pos);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VehicleRL {
+    pub wheels: [WheelInfo; NUM_WHEELS],
+}
+
+impl Default for VehicleRL {
+    fn default() -> Self {
+        Self {
+            wheels: [WheelInfo::DEFAULT; NUM_WHEELS],
+        }
+    }
+}
+
+impl VehicleRL {
+    /// Reset transient wheel contacts for planning reuse. Keeps config.
+    pub fn reset_transient_contacts(&mut self) {
+        for wheel in &mut self.wheels {
+            wheel.raycast_info = None;
+            wheel.hard_point = Vec3A::ZERO;
+            wheel.axle_dir = Vec3A::ZERO;
+            wheel.engine_force = 0.0;
+            wheel.brake = 0.0;
+            wheel.steer_angle = 0.0;
+            wheel.vel_at_contact_point = Vec3A::ZERO;
+            wheel.lat_friction = 1.0;
+            wheel.long_friction = 1.0;
+            wheel.extra_pushback = 0.0;
+            // Keep chassis_connection_point_cs, suspension_rest_length_1,
+            // wheels_radius, suspension_force_scale, real_ray_length.
+        }
+    }
+
+    pub fn get_upwards_dir_from_wheel_contacts(&self, cb: &RigidBody) -> Vec3A {
+        let mut sum_contact_dir = Vec3A::ZERO;
+        for wheel in &self.wheels {
+            if let Some(raycast_info) = wheel.raycast_info.as_ref()
+                && raycast_info.is_in_contact_with_world
+            {
+                sum_contact_dir += raycast_info.contact_normal;
+            }
+        }
+
+        sum_contact_dir
+            .try_normalize()
+            .unwrap_or_else(|| cb.get_up_vector())
+    }
+
+    /// Number of wheels whose last raycast hit a world body.
+    pub fn num_world_contacts(&self) -> usize {
+        self.wheels
+            .iter()
+            .filter(|wheel| {
+                wheel
+                    .raycast_info
+                    .as_ref()
+                    .is_some_and(|info| info.is_in_contact_with_world)
+            })
+            .count()
+    }
+
     pub fn update(
         &mut self,
-        chassis: &mut RigidBody,
+        collision_world: &mut DiscreteDynamicsWorld,
         time_step: f32,
         handbrake_val: f32,
         real_throttle: f32,
     ) {
-        self.update_wheel_trans(chassis);
+        let chassis_trans = *collision_world.collision_obj.get_world_trans();
+        let chassis_translation = chassis_trans.translation;
+        let friction_scale = collision_world.collision_obj.mass / 3.0;
 
-        let targets = self.get_raycast_targets();
-        let ray_results =
-            StaticPlaneShape::perform_raycast(&self.raycast_info.hard_point, &targets);
-        self.raycast_info.contact_point = ray_results;
+        let mut sources = [Vec3A::ZERO; NUM_WHEELS];
+        let mut targets = [Vec3A::ZERO; NUM_WHEELS];
 
-        self.apply_ray_casts(chassis);
+        for (i, wheel) in self.wheels.iter_mut().enumerate() {
+            (sources[i], targets[i]) = wheel.prepare_for_raycast(&chassis_trans);
+        }
 
-        self.refresh_friction_curves(chassis, handbrake_val, real_throttle);
+        // Copy hit geometry so later wheel resolves can read updated body velocities.
+        let owned_hits: [Option<(Vec3A, Vec3A)>; NUM_WHEELS] = std::array::from_fn(|i| {
+            StaticPlaneShape::perform_raycast(sources[i], targets[i]).map(|point| (point, Vec3A::Z))
+        });
 
-        let contact_rel = self.contact_rel_pos(chassis);
-        let contact_vel = self.contact_point_vels(chassis, contact_rel);
+        // Front wheels normally share one steer angle, so their steered
+        // axle is identical. Compute it lazily and reuse it while the
+        // steer angle matches (each build needs a sin/cos pair). If a
+        // front wheel ever carries a different angle, fall back to its
+        // own axle with the original formula.
+        let mut front_axle_cache: Option<(f32, Vec3A)> = None;
+        let mut contact_offsets = [Vec3A::ZERO; NUM_WHEELS];
+        let mut num_wheels_in_contact = 0;
+        // Visit the wheels in array order. The side index mapping is mirrored,
+        // so array order matches the physical side order. A multi-wheel push
+        // then adds in that order.
+        for i in 0..NUM_WHEELS {
+            let Some((contact_point, contact_normal)) = owned_hits[i] else {
+                self.wheels[i].reset_wheel_suspension();
+                continue;
+            };
+            let wheel = &mut self.wheels[i];
+            let chassis = &collision_world.collision_obj;
+            num_wheels_in_contact += 1;
+            let front = i < 2;
+            let steer_angle = wheel.steer_angle;
+            let axle_dir = if front {
+                match front_axle_cache {
+                    Some((cached_angle, cached_axle)) if cached_angle == steer_angle => cached_axle,
+                    _ => {
+                        let axle = steered_right_column(
+                            chassis_trans.matrix3.z_axis,
+                            chassis_trans.matrix3.y_axis,
+                            steer_angle,
+                        );
+                        front_axle_cache = Some((steer_angle, axle));
+                        axle
+                    }
+                }
+            } else {
+                chassis_trans.matrix3.y_axis
+            };
 
-        self.update_suspension(chassis, contact_rel[0], contact_rel[1], time_step);
+            contact_offsets[i] = wheel.apply_ray_cast(
+                chassis,
+                &chassis_trans,
+                axle_dir,
+                contact_point,
+                contact_normal,
+                time_step,
+                front,
+            );
 
-        self.calc_friction_impulses(chassis, contact_rel, contact_vel, time_step);
+            wheel.refresh_friction_curves(
+                chassis,
+                chassis_translation,
+                contact_normal,
+                handbrake_val,
+                real_throttle,
+            );
+        }
 
-        // note: all suspension MUST be updated before impulses are applied
-        self.apply_friction_impulses(chassis, contact_rel, time_step);
+        if num_wheels_in_contact < 3 {
+            for wheel in &mut self.wheels {
+                wheel.engine_force /= 4.0;
+            }
+        }
 
-        self.had_world_contact = true;
-    }
+        if num_wheels_in_contact == 0 {
+            return;
+        }
 
-    fn update_suspension(&self, cb: &mut RigidBody, rel_x: Vec4, rel_y: Vec4, delta_time: f32) {
-        const COMPRESSION_DAMPING: Vec4 = Vec4::splat(bullet_vehicle::WHEELS_DAMPING_COMPRESSION);
-        const RELAXATION_DAMPING: Vec4 = Vec4::splat(bullet_vehicle::WHEELS_DAMPING_RELAXATION);
-
-        let force = (self.suspension_rest_length_1 - self.suspension_length)
-            * bullet_vehicle::SUSPENSION_STIFFNESS;
-
-        let damping_vel_scale = Vec4::select(
-            self.suspension_relative_vel.cmplt(Vec4::ZERO),
-            COMPRESSION_DAMPING,
-            RELAXATION_DAMPING,
+        let chassis = &mut collision_world.collision_obj;
+        Self::apply_wheel_impulses(
+            chassis,
+            &mut self.wheels,
+            &chassis_trans,
+            &contact_offsets,
+            time_step,
+            friction_scale,
         );
-
-        let suspension_force = (force - damping_vel_scale * self.suspension_relative_vel)
-            * self.suspension_force_scale;
-        let suspension_force = suspension_force.max(Vec4::ZERO) * delta_time;
-
-        let total_force =
-            suspension_force.x + suspension_force.y + suspension_force.z + suspension_force.w;
-        cb.lin_vel.z += total_force * cb.inv_mass;
-
-        let torque_x = rel_y * suspension_force;
-        let torque_y = -rel_x * suspension_force;
-
-        cb.ang_vel += cb.inv_inertia_tensor_world.x_axis * torque_x.element_sum()
-            + cb.inv_inertia_tensor_world.y_axis * torque_y.element_sum();
     }
+
+    /// Apply the wheel suspension and friction impulses to the chassis.
+    ///
+    /// Apply all suspension impulses first. Calculate all friction impulses
+    /// from that chassis state before applying any of them. Visit the wheels
+    /// in array order to preserve the floating-point sum.
+    fn apply_wheel_impulses(
+        chassis: &mut RigidBody,
+        wheels: &mut [WheelInfo; NUM_WHEELS],
+        chassis_trans: &glam::Affine3A,
+        contact_offsets: &[Vec3A; NUM_WHEELS],
+        time_step: f32,
+        friction_scale: f32,
+    ) {
+        for (wheel, &contact_offset) in wheels.iter_mut().zip(contact_offsets) {
+            wheel.update_suspension(chassis, contact_offset, time_step);
+        }
+
+        let dt_scale = time_step * friction_scale;
+        for (wheel, &contact_offset) in wheels.iter_mut().zip(contact_offsets) {
+            wheel.update_friction_impulse(chassis, contact_offset, time_step, dt_scale);
+        }
+
+        for (wheel, &contact_offset) in wheels.iter().zip(contact_offsets) {
+            wheel.apply_friction_impulses(chassis, chassis_trans, contact_offset);
+        }
+    }
+}
+
+/// Right column of a steered wheel, in world space.
+///
+/// `car_up` is the rotation axis. `car_right` is the chassis right axis in
+/// world space. `steer_angle` is the steer angle in radians.
+///
+/// The helper builds a quaternion for `steer_angle` about `car_up`, converts
+/// it to a rotation matrix, and multiplies the matrix by `car_right`.
+fn steered_right_column(car_up: Vec3A, car_right: Vec3A, steer_angle: f32) -> Vec3A {
+    let up = car_up;
+    let half_angle = steer_angle * 0.5;
+    let (sin_value, cos_value) = sin_cos(half_angle);
+
+    // Use the half angle directly when it is zero and the axis is non-zero.
+    // The division then has a zero numerator and no zero divisor.
+    let sin_scale = if half_angle == 0.0 && up.length_squared() > 0.0 {
+        half_angle
+    } else {
+        sin_value / up.length()
+    };
+
+    let cos_half = if half_angle == 0.0 { 1.0 } else { cos_value };
+
+    let q = glam::Quat::from_vec4((up * sin_scale).extend(cos_half));
+    basis_columns_from_quat(q) * car_right
+}
+
+#[inline]
+fn sin_cos(x: f32) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: The runtime check reported FMA support.
+        return unsafe { sin_cos_fma(x) };
+    }
+    sin_cos_impl(x)
+}
+
+#[inline(always)]
+fn sin_cos_impl(x: f32) -> (f32, f32) {
+    if x.abs() <= std::f32::consts::FRAC_PI_4 {
+        reduced_sin_cosf(x)
+    } else {
+        sin_cos_wide(x)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn sin_cos_wide(x: f32) -> (f32, f32) {
+    (sinf(x), cosf(x))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn sin_cos_fma(x: f32) -> (f32, f32) {
+    sin_cos_impl(x)
 }
