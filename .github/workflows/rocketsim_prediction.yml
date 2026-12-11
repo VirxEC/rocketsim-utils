@@ -1,0 +1,100 @@
+name: Build RocketSim prediction
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    tags: ['rocketsim_prediction-v*']
+    paths:
+      - .github/workflows/rocketsim_prediction.yml
+      - Cargo.toml
+      - rocketsim_prediction/**
+      - collision_meshes/**
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            rid: linux-x64
+            shared: librocketsim_prediction.so
+            archive: librocketsim_prediction.a
+            release_archive: librocketsim_prediction-linux-x64.a
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rid: win-x64
+            shared: rocketsim_prediction.dll
+            archive: rocketsim_prediction.lib
+            release_archive: rocketsim_prediction.lib
+          - os: macos-15
+            target: aarch64-apple-darwin
+            rid: osx-arm64
+            shared: librocketsim_prediction.dylib
+            archive: librocketsim_prediction.a
+            release_archive: librocketsim_prediction-osx-arm64.a
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+          targets: ${{ matrix.target }}
+      - name: Test embedded meshes
+        run: cargo +nightly test -p rocketsim_prediction --target ${{ matrix.target }}
+      - name: Build shared library and static archive
+        if: runner.os != 'Windows'
+        run: cargo +nightly build -Z build-std=std,panic_abort -p rocketsim_prediction --profile prediction-release --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: -Zlocation-detail=none
+      - name: Build static archive with the dynamic Windows CRT
+        if: runner.os == 'Windows'
+        run: cargo +nightly rustc -Z build-std=std,panic_abort -p rocketsim_prediction --profile prediction-release --target ${{ matrix.target }} --crate-type staticlib
+        env:
+          RUSTFLAGS: -Zlocation-detail=none
+      - name: Build DLL with the static Windows CRT
+        if: runner.os == 'Windows'
+        run: cargo +nightly rustc -Z build-std=std,panic_abort -p rocketsim_prediction --profile prediction-release --target ${{ matrix.target }} --crate-type cdylib
+        env:
+          RUSTFLAGS: -Zlocation-detail=none -C target-feature=+crt-static
+      - name: Stage libraries
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          cp 'target/${{ matrix.target }}/prediction-release/${{ matrix.shared }}' artifacts/
+          cp 'target/${{ matrix.target }}/prediction-release/${{ matrix.archive }}' 'artifacts/${{ matrix.release_archive }}'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rocketsim_prediction-${{ matrix.rid }}
+          path: artifacts/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/rocketsim_prediction-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rocketsim_prediction-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            librocketsim_prediction.so
+            librocketsim_prediction-linux-x64.a
+            rocketsim_prediction.dll
+            rocketsim_prediction.lib
+            librocketsim_prediction.dylib
+            librocketsim_prediction-osx-arm64.a
+          fail_on_unmatched_files: true
+          generate_release_notes: true

@@ -1,6 +1,12 @@
 target/
 Cargo.lock
-collision_meshes/
+/collision_meshes/**
+!/collision_meshes/soccar/
+!/collision_meshes/soccar/*.cmf
+!/collision_meshes/hoops/
+!/collision_meshes/hoops/*.cmf
+!/collision_meshes/dropshot/
+!/collision_meshes/dropshot/*.cmf
 build/
 *.svg
 *.data*

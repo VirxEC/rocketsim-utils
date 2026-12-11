@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["air_sim", "ball_sim", "ball_sim_cpp", "drive_sim", "turn_sim"]
+members = ["air_sim", "ball_sim", "ball_sim_cpp", "drive_sim", "rocketsim_prediction", "turn_sim"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +24,11 @@ opt-level = 2
 [profile.release]
 strip = true
 lto = true
+
+[profile.prediction-release]
+inherits = "release"
+codegen-units = 1
+panic = "abort"
 
 [profile.release-with-debug]
 inherits = "release"

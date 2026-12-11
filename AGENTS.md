@@ -1,9 +1,9 @@
 # RocketSim Utils
 
-Workspace of single-purpose, faster-than-RocketSim re-implementations of
-Rocket League physics. Each crate copies the RocketSim logic it needs rather
-than wrapping it, so **every `rocketsim` release requires a manual sync**
-(see `.agents/skills/update-rocketsim/`).
+Workspace of single-purpose Rocket League physics tools. The optimized
+simulators copy the RocketSim logic they need, so **every `rocketsim` release
+requires a manual sync** (see `.agents/skills/update-rocketsim/`).
+`rocketsim_prediction` uses RocketSim directly.
 
 ## Crates
 
@@ -15,10 +15,12 @@ than wrapping it, so **every `rocketsim` release requires a manual sync**
   `Arena` hardcodes Octane). No demos, no dynamic bodies.
 - `air_sim` — 1 airborne car, no ball/pads/ground. No wheels or ground contact.
 - `turn_sim` — pure in-air rotation. No state beyond rot/ang-vel.
+- `rocketsim_prediction` — C ABI ball forecasts for RLBot Core. Uses a
+  car-free RocketSim arena and embeds its collision meshes.
 
-`rocketsim` appears only in `[dev-dependencies]` for parity tests.
-`Cargo.lock` is gitignored. `collision_meshes/` is gitignored but required at
-test runtime for `ball_sim` and RS-side parity setup.
+Only `rocketsim_prediction` uses `rocketsim` outside parity tests.
+`Cargo.lock` is gitignored. `ball_sim` and the parity tests read the workspace's
+`collision_meshes/` directory at runtime.
 
 ## Commands
 

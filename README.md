@@ -1,7 +1,7 @@
 # RocketSim Utils
 
 Based off of [RocketSim v3](https://github.com/ZealanL/RocketSim/tree/v3-rust),
-RocketSim utils is a collection of various single-purpose tools that are at least 2x faster than using a full RocketSim instance.
+RocketSim Utils provides specialized Rocket League physics tools.
 
 ## ball_sim
 
@@ -11,6 +11,13 @@ Simulates 1 ball, no cars, no boost pads. Requires collision meshes.
 ## ball_sim_cpp
 
 C++ bindings for `ball_sim` built with the CXX crate. Includes a CMake example project under `ball_sim_cpp/make_example` that builds the Rust static library via Cargo and links a C++ executable against it.
+
+## rocketsim_prediction
+
+Provides six-second ball forecasts through a C ABI for RLBot Core. This crate
+uses a RocketSim arena without cars. It does not use `ball_sim`, which does not
+implement Snowday or Dropshot. See the [predictor README](rocketsim_prediction/README.md)
+for the ABI, mesh layout, and release steps.
 
 ## drive_sim
 
