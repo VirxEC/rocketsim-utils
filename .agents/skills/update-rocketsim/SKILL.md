@@ -18,7 +18,9 @@ grep -rn 'rocketsim =' --include="Cargo.toml" . | grep -v target
 ```
 
 Pins live in the `[dev-dependencies]` of `air_sim`, `ball_sim`, `drive_sim`,
-and `turn_sim` (used only by parity tests). `Cargo.lock` is gitignored.
+and `turn_sim` (used only by parity tests), plus an exact `=x.y.z` pin in the
+`[dependencies]` of `rocketsim_prediction` (it uses RocketSim directly, so its
+bump is mechanical). `Cargo.lock` is gitignored.
 
 ## 2. Diff the upstream crates
 
@@ -49,7 +51,7 @@ Incremental diffs (`old→new` only) are what matter. Ignore `Cargo.toml`
 | `src/sim/ue3.rs` + `sim/ue3/quaternion.rs`, `src/shared/math.rs` + `shared/ucrt_math*` | helpers in each util that needs them | Engine rotator/sine-table helpers, `dodge_direction`, `quat_axes`, `quat_rotate`, engine `sinf`/`cosf`/`powf`/`atan2f` |
 | `src/sim/car/car_controls.rs` | `air_sim/.../car_controls.rs` | Only `pyr()`/`with_pyr()`-style API changes apply; `drive_sim`/`turn_sim` have reduced controls without `pyr` |
 | `src/sim/boost_pad/base.rs`, `boost_pad_grid.rs` | `drive_sim/src/sim/boost_pad/` | Only util with boost pads; port the swept-cylinder membership and quantized end-position reuse |
-| `src/sim/ball/base.rs`, `src/sim/arena/base.rs`, `src/sim/arena/planes.rs`, `src/sim/phys_state.rs` | `ball_sim/...` | Ball round-trip import, Heatseeker tick-start motion, plane contact frames + goal floors, manifold clear/count APIs |
+| `src/sim/ball/base.rs`, `src/sim/arena/base.rs`, `src/sim/arena/planes.rs`, `src/sim/phys_state.rs` | `ball_sim/...` | Ball round-trip import, Heatseeker tick-start motion, plane contact frames + goal floors, manifold clear/count APIs, kickoff launch checks the quantized position |
 | `src/sim/consts.rs` | each util's `consts` | Utils keep intentional subsets — only port values they actually use |
 | `src/bullet/.../vehicle_rl.rs` reorderings | usually N/A | `drive_sim` has a simplified floor-only SIMD vehicle with no ground-stick/pushback/dynamic bodies; `ball_sim` has its own dispatcher |
 | `src/bullet/linear_math/transform_util.rs`, `game_rotation.rs`, `util.rs` | `air_sim` + `drive_sim` rigid bodies | Orientation integrates from matrix basis columns with engine trig and optional FMA; `cross_unfused`; `world_inverse_inertia` |
@@ -80,7 +82,7 @@ the ue3 backends with engine rotator math. 0.4.1 removed the math backends
 (engine scalar math is unconditional), added the ucrt math module, summed
 world torques before one inertia/tick conversion, changed wheel and torque
 order, added exact stock steering degree curves, tick-start quat snapping,
-Soccar plane contact frames and goal floors, goal mesh local frames, and the boost-pad swept-cylinder sampler.
+Soccar plane contact frames and goal floors, goal mesh local frames, and the boost-pad swept-cylinder sampler. 0.4.2 forced the effective wheel throttle to `1.0` when boost is held on ground with boost left (wheel drive, friction, sticky, auto-roll; air keeps the quantized throttle), and made the Dropshot/Hoops kickoff launch check use the quantized ball position.
 
 ## 4. Port rules
 
@@ -89,8 +91,11 @@ Soccar plane contact frames and goal floors, goal mesh local frames, and the boo
   bit-parity with RocketSim, and 1-ulp differences are real (e.g. per-body
   suspension values like 35.735 vs the old 35.75 const).
 - Known invariants (re-verify against the diff, don't assume): since 0.3.7
-  the sticky gate uses **quantized** throttle and vehicle friction input uses
-  the **quantized** throttle (boost no longer forces `1.0`); boost always
+  the sticky gate uses **quantized** throttle; since 0.4.2 held boost on
+  ground with boost left forces the effective wheel throttle to `1.0` for
+  wheel drive, wheel friction, sticky force, and auto-roll, while air forces
+  keep the quantized throttle (`drive_sim` is always grounded, `air_sim`
+  never is); boost always
   uses the ground acceleration and tick-start body quaternion; since 0.4.1
   car forces (sticky, boost, air throttle, jump, gravity) are summed before
   one `(total_force * inv_mass) * dt`; car gravity is part of that sum, not
@@ -117,6 +122,7 @@ Soccar plane contact frames and goal floors, goal mesh local frames, and the boo
 
 ```sh
 sed -i 's/rocketsim = "<old>"/rocketsim = "<new>"/' air_sim/Cargo.toml turn_sim/Cargo.toml ball_sim/Cargo.toml drive_sim/Cargo.toml
+sed -i 's/version = "=<old>"/version = "=<new>"/' rocketsim_prediction/Cargo.toml
 cargo update -p rocketsim
 cargo test --workspace
 cargo clippy --workspace --all-targets

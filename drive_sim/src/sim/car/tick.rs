@@ -138,6 +138,16 @@ impl Car {
         } = pre;
         let rb = &mut collision_world.collision_obj;
         let (quant_throttle, quant_steer) = self.quantized_axes();
+        // On ground, held boost with boost left forces the throttle to 1.
+        // The forced value feeds wheel drive, wheel friction, and sticky
+        // force. It matches catsim set_vehicle_input.
+        // `is_on_ground` still holds last tick contacts at this point.
+        let wheel_throttle =
+            if self.state.is_on_ground && self.state.controls.boost && self.state.boost > 0.0 {
+                1.0
+            } else {
+                quant_throttle
+            };
         let rotation = TickRotation::new(rb.get_world_rot());
         // The wheel step quantizes a quaternion from the snapped basis.
         // This can round differently from the cached quaternion.
@@ -153,7 +163,7 @@ impl Car {
         let wheel_forward_speed_uu = quat_rotate(wheel_quat, Vec3A::X).dot(wheel_vel_uu);
         self.update_wheel_controls(
             wheel_forward_speed_uu,
-            quant_throttle,
+            wheel_throttle,
             quant_steer,
             config.tick_time,
         );
@@ -179,7 +189,7 @@ impl Car {
         };
         let prior_sticky = prior_up.map(|dir| {
             let force =
-                self.sticky_force(dir, wheel_forward_speed_uu, quant_throttle, config.mutators);
+                self.sticky_force(dir, wheel_forward_speed_uu, wheel_throttle, config.mutators);
             (dir, force)
         });
         let mut linear_force = Vec3A::ZERO;
@@ -188,12 +198,12 @@ impl Car {
         }
         self.update_boost(rotation.forward(), config, &mut linear_force);
 
-        // Use the same quantized throttle for wheel friction and drive.
+        // Use the same forced throttle for wheel friction and drive.
         self.bullet_vehicle.update(
             collision_world,
             config.tick_time,
             self.state.handbrake_val,
-            quant_throttle,
+            wheel_throttle,
         );
 
         let rb = &mut collision_world.collision_obj;
@@ -204,7 +214,7 @@ impl Car {
             let sticky_force = self.sticky_force(
                 upwards_dir,
                 forward_speed_uu,
-                quant_throttle,
+                wheel_throttle,
                 config.mutators,
             );
             linear_force = sticky_force + linear_force;
