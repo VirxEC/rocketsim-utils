@@ -99,27 +99,26 @@ impl GridBroadphase {
         // Dispatch static contacts in component order when only the ball can
         // move. The sweep can retain these pairs in a different order as its
         // edges move. Dispatch order affects the split impulses.
-        if pairs.len() <= 1 {
-            for pair in pairs {
-                dispatcher.near_callback(
-                    ball_obj,
-                    collision_objs,
-                    &handles[other_proxy(pair)],
-                    contact_added_callback,
-                );
-            }
-            return;
-        }
-
         let ball_idx = BALL_BODY_IDX;
         dispatch_order.clear();
-        dispatch_order.extend(0..pairs.len());
-        dispatch_order.sort_by_key(|&i| {
-            let pair = &pairs[i];
+        // Only the ball moves. Pairs without the ball cannot make a
+        // contact that affects the ball. Skip them. This also keeps the
+        // sort small when many static bodies overlap each other.
+        for (index, pair) in pairs.iter().enumerate() {
             let a = handles[pair.proxy0].client_obj_idx;
             let b = handles[pair.proxy1].client_obj_idx;
-            if a == ball_idx { b } else { a }
-        });
+            if a == ball_idx || b == ball_idx {
+                dispatch_order.push(index);
+            }
+        }
+        if dispatch_order.len() > 1 {
+            dispatch_order.sort_by_key(|&i| {
+                let pair = &pairs[i];
+                let a = handles[pair.proxy0].client_obj_idx;
+                let b = handles[pair.proxy1].client_obj_idx;
+                if a == ball_idx { b } else { a }
+            });
+        }
         for &i in dispatch_order.iter() {
             let pair = &pairs[i];
             dispatcher.near_callback(

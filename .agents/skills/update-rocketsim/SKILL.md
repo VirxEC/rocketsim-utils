@@ -56,7 +56,7 @@ Incremental diffs (`old→new` only) are what matter. Ignore `Cargo.toml`
 | `src/bullet/.../vehicle_rl.rs` reorderings | usually N/A | `drive_sim` has a simplified floor-only SIMD vehicle with no ground-stick/pushback/dynamic bodies; `ball_sim` has its own dispatcher |
 | `src/bullet/linear_math/transform_util.rs`, `game_rotation.rs`, `util.rs` | `air_sim` + `drive_sim` rigid bodies | Orientation integrates from matrix basis columns with engine trig and optional FMA; `cross_unfused`; `world_inverse_inertia` |
 | `src/bullet/dynamics/simulation_island_manager.rs` | `ball_sim/.../dispatch/collision_world.rs` | One dynamic body means every island key is equal, but RocketSim still sorts `active_manifolds`; port the equal-key permutation or long runs drift |
-| `src/bullet/collision/broadphase/axis_sweep.rs`, `grid_broadphase.rs` | `ball_sim/.../broadphase/` | Port pair insertion/removal order and exact plane bounds; a single ball still resolves multiple static pairs in a stable order |
+| `src/bullet/collision/broadphase/axis_sweep.rs`, `grid_broadphase.rs`, `overlapping_pair_cache.rs` | `ball_sim/.../broadphase/` | Port pair insertion/removal order and exact plane bounds; a single ball still resolves multiple static pairs in a stable order; retain no static-static pair, and dispatch only pairs that involve the ball |
 | `src/bullet/collision/shapes/static_plane_shape.rs`, `dispatch/convex_plane_collision_alg.rs` | `ball_sim/...` | Plane contact frames, ray normals/fractions, bounded goal floors, `contains_contact` |
 | `src/bullet/collision/shapes/triangle_shape.rs` | `ball_sim/...` | Triangle normal uses unfused cross and `1 / length`; face containment uses unfused cross |
 | `src/base.rs` Soccar mesh ordering and goal local frames | `ball_sim/src/base.rs` | Sort Soccar meshes by `GameMode::soccar_component_order`; goal meshes need the 0.4.1 local frame table or contacts shift |
@@ -82,7 +82,7 @@ the ue3 backends with engine rotator math. 0.4.1 removed the math backends
 (engine scalar math is unconditional), added the ucrt math module, summed
 world torques before one inertia/tick conversion, changed wheel and torque
 order, added exact stock steering degree curves, tick-start quat snapping,
-Soccar plane contact frames and goal floors, goal mesh local frames, and the boost-pad swept-cylinder sampler. 0.4.2 forced the effective wheel throttle to `1.0` when boost is held on ground with boost left (wheel drive, friction, sticky, auto-roll; air keeps the quantized throttle), and made the Dropshot/Hoops kickoff launch check use the quantized ball position.
+Soccar plane contact frames and goal floors, goal mesh local frames, and the boost-pad swept-cylinder sampler. 0.4.2 forced the effective wheel throttle to `1.0` when boost is held on ground with boost left (wheel drive, friction, sticky, auto-roll; air keeps the quantized throttle), and made the Dropshot/Hoops kickoff launch check use the quantized ball position. 0.4.3 stopped retaining static-static broadphase pairs. It also skipped pairs without the ball at dispatch. The other 0.4.3 changes were doc-only.
 
 ## 4. Port rules
 

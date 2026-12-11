@@ -77,6 +77,14 @@ pub struct BroadphaseProxy {
     pub unique_id: u32,
 }
 
+impl BroadphaseProxy {
+    /// True when this proxy is a static body.
+    #[inline]
+    pub(super) fn is_static(&self) -> bool {
+        (self.collision_filter_group & CollisionFilterGroups::Static as u8) != 0
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct BroadphasePair {
     pub proxy0: usize,

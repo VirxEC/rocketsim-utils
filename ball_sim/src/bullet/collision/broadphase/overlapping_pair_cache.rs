@@ -30,6 +30,13 @@ impl OverlappingPairCache {
         proxy1: &BroadphaseProxy,
         proxy1_idx: usize,
     ) -> bool {
+        // Two static bodies never move relative to each other. Do not
+        // retain the pair. Static groups with a custom bit pass the
+        // filter test against each other, so check this first.
+        if proxy0.is_static() && proxy1.is_static() {
+            return false;
+        }
+
         if !Self::needs_broadphase_collision(proxy0, proxy1) {
             return false;
         }
