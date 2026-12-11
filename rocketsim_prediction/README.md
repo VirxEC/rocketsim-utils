@@ -1,6 +1,6 @@
 # rocketsim_prediction
 
-C ABI ball prediction for RLBot. The crate uses RocketSim 0.4.1 to predict up
+C ABI ball prediction for RLBot. The crate uses RocketSim to predict up
 to 720 future ball ticks. It owns one reusable arena with no cars. The
 library contains the collision meshes.
 
@@ -30,12 +30,27 @@ for Native AOT. It builds the DLL with the static C runtime.
 
 ## Release and update Core
 
-The `Build RocketSim prediction` GitHub workflow builds and tests three
-platforms. A push to `master` that changes the predictor or a manual workflow
-run produces artifacts. A tag of the form `rocketsim_prediction-vX.Y.Z`
-adds those files to [GitHub Releases](https://github.com/VirxEC/rocketsim-utils/releases).
+Push a new `rocketsim_prediction-vX.Y.Z` tag to publish a
+[GitHub Release](https://github.com/VirxEC/rocketsim-utils/releases). The
+workflow builds and tests Linux x64, Windows x64, and macOS arm64. It then
+publishes the six library files and `SHA256SUMS` as release assets. A branch
+push or a manual run produces only temporary workflow artifacts.
+[Enable release immutability](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)
+in the repository settings to prevent changes to published release assets.
 
-Copy the release libraries into `RLBotCS/lib/rocketsim_prediction/` in Core:
+Download the assets for the exact release tag. Verify their hashes before
+renaming or copying files:
+
+```sh
+sha256sum -c SHA256SUMS
+```
+
+On macOS, use `shasum -a 256 -c SHA256SUMS`. On Windows, use
+`Get-FileHash -Algorithm SHA256 <file>` and compare the result with the entry
+for that file. A matching hash confirms that the file has the same bytes
+as the release asset listed in the manifest.
+
+Copy the verified libraries into `RLBotCS/lib/rocketsim_prediction/` in Core:
 
 | Core subdirectory | Shared library | Static release file |
 | --- | --- | --- |
@@ -47,8 +62,10 @@ Rename both Unix archives to `librocketsim_prediction.a` in their respective
 Core subdirectories. Core uses the shared library for development and the
 static archive for Native AOT publish.
 
-Run Core's tests. Record the source release tag when you commit the binaries
-to Core. Core does not build or download the library.
+Run Core's tests. Record the release tag when you commit the binaries to
+Core. Renaming an archive does not change its hash. To verify a copy in
+Core, compare its hash with the entry for the original release file. Core
+does not build or download the library.
 
 ## Collision meshes
 

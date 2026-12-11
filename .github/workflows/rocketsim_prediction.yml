@@ -77,7 +77,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/rocketsim_prediction-v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rocketsim_prediction-v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -87,14 +87,23 @@ jobs:
         with:
           pattern: rocketsim_prediction-*
           merge-multiple: true
-      - uses: softprops/action-gh-release@v3
-        with:
-          files: |
+          path: release-assets
+      - name: Publish binaries and SHA-256 manifest
+        shell: bash
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          assets=(
             librocketsim_prediction.so
             librocketsim_prediction-linux-x64.a
             rocketsim_prediction.dll
             rocketsim_prediction.lib
             librocketsim_prediction.dylib
             librocketsim_prediction-osx-arm64.a
-          fail_on_unmatched_files: true
-          generate_release_notes: true
+          )
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS \
+            --verify-tag --generate-notes \
+            --notes 'Verify the downloaded libraries against SHA256SUMS.'
